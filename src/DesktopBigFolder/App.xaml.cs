@@ -1,0 +1,1852 @@
+// 文件：src\DesktopBigFolder\App.xaml.cs
+// 说明：DesktopBigFolder 源码文件；具体职责、边界条件与安全约束见文件内类/方法中文注释。
+
+using System.Diagnostics;
+using System.IO;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Threading;
+using DesktopBigFolder.Controls;
+using DesktopBigFolder.Models;
+using DesktopBigFolder.Native;
+using DesktopBigFolder.Services;
+using DesktopBigFolder.Views;
+using Microsoft.Win32;
+
+namespace DesktopBigFolder;
+
+/// <summary>
+/// 应用入口与生命周期协调器。
+///
+/// 单进程、无后台服务：托盘图标 + 每张卡片一个无边框顶层工具窗口 + 一个按需展开的 WPF 浮层。
+/// 配置/引用校验/文件监听/启动器均为独立服务，UI 只负责显示与交互。
+/// </summary>
+public partial class App : Application
+{
+    private readonly List<BigFolderWindow> _windows = new();
+    private SingleInstanceService? _singleInstance;
+    private IpcServer? _ipc;
+    private ConfigService? _configService;
+    private AppConfig _config = new();
+    private ReferenceService? _references;
+    private ShellIconService? _icons;
+    private ThemeService? _theme;
+    private ShellIntegrationService? _shellIntegration;
+    private StartupService? _startup;
+    private ReferenceWatcherService? _watcher;
+    private LaunchService? _launch;
+    private TrayIconService? _tray;
+    private DesktopInteractionWatcher? _interaction;
+    private DesktopIconService? _desktopIcons;
+    private VaultService? _vault;
+    private ExpandedPanelWindow? _panel;
+    private SnapGuideWindow? _snapGuides;
+    private WallpaperWatcher? _wallpaper;
+    private DispatcherTimer? _saveTimer;
+    private DispatcherTimer? _trimTimer;
+    private DispatcherTimer? _panelRecycleTimer;
+    private string _executablePath = string.Empty;
+    private bool _cardsVisible = true;
+    private bool _exiting;
+    private bool _oleInitialized;
+    private bool _displayChangeSubscribed;
+    private string[] _startupArgs = Array.Empty<string>();
+
+    private Rect WorkArea
+    {
+        get
+        {
+            var area = SystemParameters.WorkArea;
+            if (area.Width < 200 || area.Height < 200)
+                return new Rect(0, 0, 1366, 728);
+            return area;
+        }
+    }
+
+    protected override void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+        ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        _startupArgs = e.Args ?? Array.Empty<string>();
+
+        // 兜底异常日志：不把第三方/UI 异常静默吞掉，也不弹主窗口。
+        DispatcherUnhandledException += (_, args) =>
+        {
+            LogService.Error("UI 线程未处理异常。", args.Exception);
+            args.Handled = true;
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+            LogService.Error("AppDomain 未处理异常。", args.ExceptionObject as Exception);
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            LogService.Error("未观察的任务异常。", args.Exception);
+            args.SetObserved();
+        };
+
+        try
+        {
+            // 安装器以管理员身份运行，但本入口通过 runasoriginaluser 以原登录用户执行，
+            // 因此这里写的是原用户的 HKCU Run，而不是管理员账户的 Run。
+            var startupArg = _startupArgs.FirstOrDefault(a =>
+                a.StartsWith("--register-startup=", StringComparison.OrdinalIgnoreCase));
+            if (startupArg is not null)
+            {
+                bool enable = !startupArg.EndsWith("=0", StringComparison.Ordinal);
+                var exePath = ShellIntegrationService.CurrentExecutablePath;
+                new StartupService().SetEnabled(enable, exePath);
+                // 同步配置里的开机启动意图，避免“Run 已删除但托盘仍显示开启”。
+                try
+                {
+                    var configService = new ConfigService();
+                    var cfg = configService.Load();
+                    cfg.StartWithWindows = enable;
+                    configService.Save(cfg);
+                }
+                catch (Exception ex)
+                {
+                    LogService.Warn($"同步开机启动配置失败：{ex.GetType().Name}");
+                }
+                // 安装器已写 HKLM Shell 项；这里由原用户进程通知 Shell 刷新并清理旧 HKCU 项。
+                new ShellIntegrationService(exePath).Register();
+                Shutdown(0);
+                return;
+            }
+
+            if (_startupArgs.Contains("--selftest", StringComparer.OrdinalIgnoreCase))
+            {
+                var code = SelfTestRunner.Run(Path.Combine(AppPaths.Root, "selftest.log"));
+                try
+                {
+                    NativeMethods.AttachConsole(NativeMethods.ATTACH_PARENT_PROCESS);
+                    Console.WriteLine($"DesktopBigFolder selftest result: {code}");
+                }
+                catch { }
+                Shutdown(code);
+                return;
+            }
+
+            // 卸载/修复流程使用：把保管库里的文件全部移回桌面后退出，不启动任何 UI。
+            // 安装器的 [UninstallRun] 会调用它，避免卸载后文件留在数据目录里被一并清掉。
+            if (_startupArgs.Contains("--restore-vault", StringComparer.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    // 卸载前的最后一道保险：保管库文件若被残留实例占用，移动会失败并把
+                    // 文件留在数据目录里，随后被卸载器删除 = 用户文件丢失。
+                    // 因此先确保没有其它实例存活（最多 6 秒，超时强杀）。
+                    int remaining = ProcessShutdown.WaitForOthers(TimeSpan.FromSeconds(6));
+                    if (remaining > 0)
+                        LogService.Warn($"--restore-vault：仍有 {remaining} 个实例未能结束，还原可能不完整。");
+
+                    var cfgService = new ConfigService();
+                    var cfg = cfgService.Load();
+                    var vault = new VaultService();
+                    int restored = vault.RestoreAll(cfg.Folders, keepStorage: false);
+                    cfgService.Save(cfg);
+                    LogService.Info($"命令行还原保管库：{restored} 个条目。");
+                }
+                catch (Exception ex)
+                {
+                    LogService.Error("命令行还原保管库失败。", ex);
+                }
+                Shutdown(0);
+                return;
+            }
+
+            if (_startupArgs.Contains("--shutdown", StringComparer.OrdinalIgnoreCase))
+            {
+                // 修复：安装器/卸载器只等待"本进程"退出。旧实现发出 IPC 后立刻自退，
+                // 旧实例仍在还原保管库，安装器便在新旧进程并行期间覆盖文件，
+                // 于是弹出"请先终止这些进程"。
+                // 现在改为：请求优雅退出（会还原保管库、清理托盘）→ 等旧实例真正消失 →
+                // 超时才强杀，最后按清理结果返回退出码供安装器判断。
+                // 快速路径：没有其它实例时不必等 IPC 连接超时，直接退出。
+                if (ProcessShutdown.WaitForOthers(TimeSpan.Zero, forceKill: false) == 0)
+                {
+                    LogService.Info("--shutdown：未发现运行中的实例，直接退出。");
+                    Shutdown(0);
+                    return;
+                }
+
+                bool acknowledged = IpcClient.SendAndWaitAck("shutdown", 2500);
+                int remaining = ProcessShutdown.WaitForOthers(TimeSpan.FromSeconds(12));
+                LogService.Info($"--shutdown：IPC 应答={acknowledged}，清理后残留实例={remaining}");
+                Shutdown(remaining == 0 ? 0 : 2);
+                return;
+            }
+
+            if (_startupArgs.Contains("--version", StringComparer.OrdinalIgnoreCase))
+            {
+                // 版本号以程序集为准，避免代码里写死版本号与 csproj 不一致。
+                LogService.Info($"DesktopBigFolder {typeof(App).Assembly.GetName().Version}");
+                Shutdown(0);
+                return;
+            }
+
+            // 缺陷 2：Windows UIPI 会阻止资源管理器（Medium）向提权进程投递 OLE 拖放，
+            // 表现为“桌面图标拖不进大文件夹”。本程序的既定运行权限是普通用户，
+            // 因此检测到提权时先请求以普通权限重启一次（放在单实例检测之前，
+            // 避免重启出的新进程被旧实例的互斥体挡掉）。
+            //
+            // v1.5.0 修复：标记不再通过 explorer 命令行传递（explorer 会把多出来的开关
+            // 当成无法解析的路径，退回打开“文档”文件夹），改为读一次性票券文件；
+            // 同时按票券里的旧进程 Id 等待它退出，避免两个实例抢互斥体导致新进程空转退出。
+            bool relaunched = _startupArgs.Contains("--relaunched-standard", StringComparer.OrdinalIgnoreCase);
+            int relaunchSourcePid = 0;
+            if (!relaunched)
+                relaunched = RelaunchTicket.Consume(
+                    RelaunchTicket.PathFor(AppPaths.Root), DateTime.UtcNow, out relaunchSourcePid);
+
+            if (relaunched && relaunchSourcePid > 0 && relaunchSourcePid != Environment.ProcessId)
+            {
+                // 旧实例正在还原保管库/注销托盘，给它最多 8 秒；超时后继续启动，
+                // 由下面的单实例逻辑决定是转发还是接管。
+                bool exited = ProcessShutdown.WaitForProcess(relaunchSourcePid, TimeSpan.FromSeconds(8));
+                LogService.Info($"重定向启动：等待旧实例 {relaunchSourcePid} 退出={exited}");
+            }
+
+            if (!relaunched && NativeMethods.IsProcessElevated())
+            {
+                if (TryRelaunchAsStandardUser())
+                {
+                    Shutdown(0);
+                    return;
+                }
+                LogService.Warn("程序以管理员权限运行：从资源管理器拖入图标会被 Windows 拦截，建议以普通权限启动。");
+            }
+
+            _singleInstance = new SingleInstanceService();
+            if (!_singleInstance.IsFirstInstance)
+            {
+                var command = _startupArgs.Contains("--new-folder-at-cursor", StringComparer.OrdinalIgnoreCase)
+                    ? "new-folder-at-cursor"
+                    : _startupArgs.Contains("--new-folder", StringComparer.OrdinalIgnoreCase)
+                        ? "new-folder"
+                        : _startupArgs.Contains("--toggle", StringComparer.OrdinalIgnoreCase) ? "toggle" : "activate";
+                IpcClient.Send(command);
+                _singleInstance.Dispose();
+                _singleInstance = null;
+                Shutdown(0);
+                return;
+            }
+
+            // F3：原生 IDropTarget 需要 UI 线程初始化 OLE。失败时仍保留 WPF AllowDrop 回退。
+            int oleResult = NativeMethods.OleInitialize(IntPtr.Zero);
+            _oleInitialized = oleResult >= 0;
+            if (!_oleInitialized)
+                LogService.Warn($"OLE 初始化失败，拖放回退 WPF：0x{oleResult:X8}");
+
+            InitializeRuntime();
+        }
+        catch (Exception ex)
+        {
+            LogService.Error("应用初始化失败。", ex);
+            try
+            {
+                MessageBox.Show(
+                    "大文件夹启动失败。详细信息已写入：\n" + AppPaths.LogDirectory,
+                    "大文件夹", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            catch { }
+            Shutdown(1);
+        }
+    }
+
+    /// <summary>
+    /// 通过资源管理器以普通权限重新启动自己。
+    /// explorer.exe 运行在登录用户的 Medium 完整性下，由它创建的本程序进程同样是
+    /// 普通权限，从而恢复 Explorer → 本程序的拖放通道（修复缺陷 2）。
+    /// 失败时返回 false，调用方继续以提权状态运行（只影响拖放）。
+    ///
+    /// v1.5.0 修复：explorer.exe 只接受**单个**路径参数。原实现多传了
+    /// "--relaunched-standard"，explorer 解析失败后按“打开失败”退回默认位置，
+    /// 用户看到的是弹出“文档”文件夹而不是启动本程序。
+    /// 现在改为 explorer 只收 exe 路径（等价于在资源管理器里双击它），
+    /// “本次是重定向启动”改由一次性票券文件传递。
+    /// </summary>
+    private static bool TryRelaunchAsStandardUser()
+    {
+        var ticket = RelaunchTicket.PathFor(AppPaths.Root);
+        try
+        {
+            var exe = ShellIntegrationService.CurrentExecutablePath;
+            if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe)) return false;
+
+            // 先发票券再启动：新进程可能瞬间就起来，票券必须先就位。
+            if (!RelaunchTicket.Issue(ticket, Environment.ProcessId))
+            {
+                LogService.Warn("无法写入重定向启动标记，保持当前权限继续运行（拖入图标可能被 Windows 拦截）。");
+                return false;
+            }
+
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "explorer.exe",
+                // 只传 exe 路径，不加任何开关：这是 explorer 唯一可靠的“打开这个文件”形式。
+                Arguments = "\"" + exe + "\"",
+                UseShellExecute = true
+            });
+            LogService.Warn("检测到以管理员权限运行：已请求通过资源管理器以普通权限重新启动（修复拖放被 UIPI 阻止）。");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            // 没启动成功就撤销票券，避免几秒后用户手动启动时被误判为重定向启动。
+            RelaunchTicket.Revoke(ticket);
+            LogService.Warn($"以普通权限重启失败：{ex.GetType().Name}");
+            return false;
+        }
+    }
+
+    private void InitializeRuntime()
+    {
+        AppPaths.EnsureDirectories();
+        _executablePath = ShellIntegrationService.CurrentExecutablePath;
+        _configService = new ConfigService();
+        _config = _configService.Load();
+        RestoreRelativePositions();
+        // v1.6.0 需求 3：旧配置里可能存在互相重叠的卡片（历史版本允许自由摆放），
+        // 启动时先按“先出现者优先”把它们推开，保证“卡片互斥”从第一帧就成立。
+        if (ResolveAllOverlaps("启动") > 0) _configService.Save(_config);
+
+        _theme = new ThemeService();
+        _theme.SetCardTheme(_config.CardTheme);
+        // v1.8.0：圆角缩放同理——它随调色板下发，晚设会让第一帧用满圆角再跳变。
+        _theme.SetCornerRadiusScale(_config.CornerRadiusScale);
+        _theme.Apply();
+        // v1.8.0：动画帧率跟随显示器刷新率；展开时还会再探一次，兼顾中途改刷新率。
+        FrameRateService.Detect();
+        _icons = new ShellIconService();
+        _references = new ReferenceService();
+        _references.ItemRemoved += OnReferenceRemoved;
+        _desktopIcons = new DesktopIconService();
+        _vault = new VaultService();
+
+        // v4 启动核对：先把配置与保管库对齐（含“上次退出已移回桌面”的条目重新收纳），
+        // 再做失效引用清理——顺序不能反，否则退出后重启会把保管库条目误判为失效。
+        int reconciled = _vault.Reconcile(_config.Folders);
+        if (reconciled > 0)
+            LogService.Info($"启动核对：调整 {reconciled} 个收纳条目。");
+
+        // 启动时清理一次失效引用（D4）：被收纳程序卸载后，这里会移除空图标条目。
+        int removed = _references.RemoveInvalidAll(_config.Folders);
+        if (removed > 0)
+        {
+            LogService.Info($"启动清理：移除 {removed} 个失效引用。");
+            _configService.Save(_config);
+        }
+
+        // 退化条目（跨卷/公共桌面/旧版本遗留）仍用隐藏属性维持“已收纳”外观，
+        // 异常退出后配置里可能保留 HiddenByApp 标记，启动时重新隐藏。
+        _desktopIcons.RehideAllItems(_config.Folders);
+
+        _shellIntegration = new ShellIntegrationService(_executablePath);
+        _shellIntegration.Register();
+        _startup = new StartupService();
+        _launch = new LaunchService(_references);
+
+        _watcher = new ReferenceWatcherService(Dispatcher);
+        _watcher.Changed += OnReferencesMayChanged;
+        _watcher.Rebuild(_config.Folders);
+
+        // v1.5.0 资源优化：展开面板改为「首次单击卡片时创建」（见 EnsurePanel）。
+        // 它是一整套 XAML 控件树 + 滚动区，常驻但绝大多数时间不可见；
+        // 懒创建后，只用卡片的用户不会再为这个窗口付出内存与 WPF 初始化开销。
+
+        // N1：参考线窗口只在拖动期间显示；不参与鼠标命中。
+        _snapGuides = new SnapGuideWindow();
+
+        // v1.10.0：壁纸变化监听（换图 / 幻灯片 / 聚焦 / 动态壁纸换帧）+ 可选的实时取帧。
+        // 监听本身只读文件属性与系统通知，代价可忽略，所以常驻；
+        // 实时取帧是重活，只在用户打开开关时启动。
+        _wallpaper = new WallpaperWatcher(Dispatcher);
+        _wallpaper.Changed += OnWallpaperChanged;
+        _wallpaper.Start();
+
+        _tray = new TrayIconService(_executablePath, _theme)
+        {
+            StateProvider = BuildTrayState
+        };
+        _tray.NewFolderRequested += () => CreateFolder(selectName: true);
+        _tray.ToggleRequested += ToggleCards;
+        _tray.ToggleNamesRequested += ToggleAllNames;
+        _tray.ToggleItemNamesRequested += ToggleAllItemNames;
+        _tray.ToggleLockRequested += ToggleLock;
+        _tray.NameFontSizeRequested += SetAllNameSize;
+        _tray.NameFontFamilyRequested += SetAllNameFont;
+        _tray.CardThemeRequested += SetCardTheme;
+        _tray.IconMaskRequested += SetIconMask;
+        _tray.NameBackgroundOpacityRequested += SetNameBackgroundOpacity;
+        _tray.PanelBlurRadiusRequested += SetPanelBlurRadius;
+        _tray.CornerRadiusScaleRequested += SetCornerRadiusScale;
+        _tray.ToggleBlurTaskbarRequested += ToggleBlurTaskbar;
+        _tray.ToggleShadowRequested += ToggleShadow;
+        _tray.ToggleStartupRequested += ToggleStartup;
+        _tray.ToggleLaunchToastRequested += ToggleLaunchToast;
+        _tray.ExitRequested += ExitApplication;
+        _tray.ExplorerRestarted += OnExplorerRestarted;
+
+        _interaction = new DesktopInteractionWatcher(Dispatcher);
+        _interaction.OutsideClicked += OnOutsideClicked;
+        _interaction.Start();
+
+        // N1/Q8：分辨率/DPI/任务栏变化后重新回算相对坐标并钳制回可见区域。
+        try
+        {
+            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+            _displayChangeSubscribed = true;
+        }
+        catch (Exception ex)
+        {
+            LogService.Warn($"显示设置监听不可用：{ex.GetType().Name}");
+        }
+
+        // v1.11.0：壁纸校准要用“卡片矩形”把卡片自身排除掉，
+        // 否则卡片的纯色表面会被当成壁纸平滑区，把配准带偏。
+        BackdropService.CardsProvider = () => _windows
+            .Where(w => w.IsHandleAlive)
+            .Select(w => w.GetCardBounds())
+            .Where(r => !r.IsEmpty)
+            .ToList();
+
+        CreateAllWindows();
+
+        _saveTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(350)
+        };
+        _saveTimer.Tick += (_, _) =>
+        {
+            _saveTimer.Stop();
+            SaveNow();
+        };
+
+        _ipc = new IpcServer(Dispatcher);
+        _ipc.CommandReceived += OnIpcCommand;
+
+        if (_startupArgs.Contains("--new-folder-at-cursor", StringComparer.OrdinalIgnoreCase))
+            CreateFolderAtCursor(selectName: true);
+        else if (_startupArgs.Contains("--new-folder", StringComparer.OrdinalIgnoreCase))
+            CreateFolder(selectName: true);
+        // v1.9.0：--menu 直接在鼠标位置打开托盘菜单（托盘图标被系统拒绝注册时的备用入口）。
+        if (_startupArgs.Contains("--menu", StringComparer.OrdinalIgnoreCase))
+            Dispatcher.BeginInvoke(new Action(() => _tray?.ShowMenuAtCursor()), DispatcherPriority.Loaded);
+        if (_startupArgs.Contains("--expand", StringComparer.OrdinalIgnoreCase))
+        {
+            var first = _config.Folders.FirstOrDefault();
+            if (first is not null) OpenPanel(first);
+        }
+
+        LogService.Info($"大文件夹已启动（托盘模式，elevated={NativeMethods.IsProcessElevated()}）。");
+
+        // v1.13.0：手动启动时给一次“已在托盘运行”的提示。
+        // 托盘程序双击后屏幕上什么都不发生，用户很容易以为没启动而反复双击。
+        if (ShouldShowLaunchToast())
+        {
+            Dispatcher.BeginInvoke(new Action(() =>
+                    LaunchToastWindow.ShowToast(() => _tray?.ShowMenuAtCursor())),
+                DispatcherPriority.Background);
+        }
+
+        // v1.12.1：启动阶段的图标解析、JIT 与首帧渲染会留下大量一次性页面，
+        // 等界面稳定下来后在空闲优先级做一次整理，常驻内存能明显回落。
+        ScheduleMemoryTrim(TimeSpan.FromSeconds(3));
+    }
+
+    /// <summary>
+    /// v1.13.0：这次启动算不算“用户手动启动”。
+    ///
+    /// 判据故意取得很窄：只要带任何开关就不算。开机自启带 --autostart、
+    /// 安装器带 --register-startup、桌面右键菜单带 --new-folder-at-cursor，
+    /// 都不是“双击一下图标”，弹提示只会打扰用户。
+    /// </summary>
+    private bool ShouldShowLaunchToast()
+    {
+        if (!_config.ShowLaunchToast) return false;
+        foreach (var arg in _startupArgs)
+        {
+            if (string.IsNullOrWhiteSpace(arg)) continue;
+            if (arg.StartsWith("-", StringComparison.Ordinal)) return false;
+        }
+        return true;
+    }
+
+    /// <summary>托盘“启动时显示提示”开关；打开时立刻预览一次，关掉时收起正在显示的提示。</summary>
+    private void ToggleLaunchToast()
+    {
+        _config.ShowLaunchToast = !_config.ShowLaunchToast;
+        ScheduleSave();
+        LogService.Info($"启动提示：{(_config.ShowLaunchToast ? "开" : "关")}");
+        if (_config.ShowLaunchToast)
+            LaunchToastWindow.ShowToast(() => _tray?.ShowMenuAtCursor());
+        else
+            LaunchToastWindow.CloseCurrent();
+    }
+
+    private TrayMenuState BuildTrayState()
+    {
+        var first = _config.Folders.FirstOrDefault();
+        return new TrayMenuState
+        {
+            CardsVisible = _cardsVisible,
+            NamesVisible = _config.Folders.Count == 0 || _config.Folders.All(f => f.ShowName),
+            ItemNamesVisible = _config.ShowItemNames,
+            Locked = _config.Locked,
+            NameBackgroundOpacity = _config.NameBackgroundOpacity,
+            NameFontSize = first?.NameFontSize ?? _config.NameFontSize,
+            NameFontFamily = first?.NameFontFamily ?? _config.NameFontFamily,
+            StartWithWindows = _startup?.IsEnabled ?? false,
+            IsDark = _theme?.IsDark ?? false,
+            Theme = _config.CardTheme,
+            IconMask = _config.IconMask,
+            PanelBlurRadius = _config.PanelBlurRadius,
+            BlurTaskbar = _config.BlurTaskbar,
+            CornerRadiusScale = _config.CornerRadiusScale,
+            ShowShadow = _config.ShowShadow,
+            ShowLaunchToast = _config.ShowLaunchToast,
+            Version = AppVersionText
+        };
+    }
+
+    /// <summary>
+    /// v1.9.0：托盘标题上显示的版本号。
+    /// 取程序集版本的前三段（1.9.0.0 → 1.9.0），与安装包/文件属性里的版本完全同源，
+    /// 不会出现“界面写 1.9.0、程序集是 1.9.1”的不一致。
+    /// </summary>
+    private static string AppVersionText
+    {
+        get
+        {
+            var version = typeof(App).Assembly.GetName().Version;
+            if (version is null) return string.Empty;
+            return $"{version.Major}.{version.Minor}.{Math.Max(0, version.Build)}";
+        }
+    }
+
+    private void CreateAllWindows()
+    {
+        if (_icons is null) return;
+        foreach (var folder in _config.Folders)
+            CreateWindow(folder);
+    }
+
+    private void CreateWindow(BigFolderModel folder)
+    {
+        if (_icons is null) return;
+        if (_windows.Any(w => ReferenceEquals(w.Folder, folder))) return;
+        try
+        {
+            ClampFolderToWorkArea(folder);
+            var window = new BigFolderWindow(folder, _icons, WorkArea,
+                (rect, disableSnap) => SnapFolder(folder, rect, disableSnap),
+                OnSnapGuidesChanged,
+                _config.ShowShadow,
+                _theme?.Palette);
+            window.Card.Configure(_config.Locked, _config.ShowItemNames, _config.NameBackgroundOpacity);
+            // v1.9.0：遮罩在创建时就下发，避免第一帧先按默认值渲染再跳变。
+            window.SetIconMask(_config.IconMask);
+            // 需求 3：拖动过程中实时把候选位置推离邻居，卡片之间永远不重叠。
+            window.Card.PlacementProvider = rect => ResolveCardRect(folder, rect);
+            // 需求 2：图标在卡片内重排后需要落盘（顺序就是配置文件里的 Items 顺序）。
+            window.Card.OrderChanged += _ => ScheduleSave();
+            // 功能 9：点击任意卡片也应收起托盘右键菜单（原实现只认“点击桌面”）。
+            window.Card.PreviewMouseDown += (_, _) => _tray?.CloseMenu();
+            window.ItemActivated += (_, f, item) => ActivateItem(f, item);
+            window.ItemContextMenuRequested += (_, f, item, _) => ShowItemMenu(f, item, default);
+            window.ExpandRequested += (_, f) => OpenPanel(f);
+            window.CardContextMenuRequested += (_, f) => ShowFolderMenu(f);
+            window.SelectionChanged += (_, f) => ClearOtherSelections(f);
+            window.FolderChanged += (_, _) => ScheduleSave();
+            window.ResizeCommitted += OnResizeCommitted;
+            window.MoveCommitted += OnMoveCommitted;
+            window.FilesDropped += (_, files) => AddFiles(folder, files);
+            window.DeleteRequested += (_, f) => DeleteFolder(f);
+            window.ItemDraggedOut += (_, f, item) => OnItemDraggedOut(f, item);
+            window.SetVisible(_cardsVisible);
+            _windows.Add(window);
+        }
+        catch (Exception ex)
+        {
+            LogService.Error($"创建卡片窗口失败：{folder.Name}", ex);
+        }
+    }
+
+    private void ClearOtherSelections(BigFolderModel selected)
+    {
+        foreach (var window in _windows)
+        {
+            if (!ReferenceEquals(window.Folder, selected))
+                window.Card.SetNameSelected(false);
+        }
+    }
+
+    private void OnResizeCommitted(BigFolderWindow window, BigFolderModel folder, int rows, int cols, double x, double y)
+    {
+        folder.Rows = rows;
+        folder.Columns = cols;
+        folder.X = x;
+        folder.Y = y;
+        ClampFolderToWorkArea(folder);
+        // 变大后的卡片可能压住邻居：提交时再解一次互斥，窗口按最终坐标重新定位。
+        ResolveFolderPlacement(folder, "改行列");
+        window.ApplyBounds();
+        UpdateRelativePosition(folder);
+        if (_panel?.IsOpen == true && ReferenceEquals(_panel.OperatingFolder, folder)) _panel.Refresh();
+        ScheduleSave();
+        RebuildWatchers();
+    }
+
+    private void ClampFolderToWorkArea(BigFolderModel folder)
+    {
+        var metrics = CardMetrics.Calculate(folder.Rows, folder.Columns, WorkArea, folder.ShowName,
+            folder.NameFontSize);
+        var area = WorkArea;
+        folder.X = Math.Clamp(folder.X, area.Left + 16, Math.Max(area.Left + 16, area.Right - metrics.WindowWidth - 16));
+        folder.Y = Math.Clamp(folder.Y, area.Top + 16, Math.Max(area.Top + 16, area.Bottom - metrics.WindowHeight - 16));
+    }
+
+    /// <summary>
+    /// N1：把当前拖动卡片与其他卡片矩形交给纯计算器；WorkArea 为当前桌面工作区。
+    /// 其他卡片的尺寸使用各自 R×C 与字号，保证 30pt 的名字行不会被忽略。
+    /// </summary>
+    private SnapResult SnapFolder(BigFolderModel moving, Rect cardRect, bool disableSnap)
+    {
+        var others = new List<Rect>();
+        foreach (var folder in _config.Folders)
+        {
+            if (ReferenceEquals(folder, moving)) continue;
+            var metrics = CardMetrics.Calculate(folder.Rows, folder.Columns, WorkArea,
+                folder.ShowName, folder.NameFontSize);
+            others.Add(new Rect(
+                folder.X + CardMetrics.WindowMargin,
+                folder.Y + CardMetrics.WindowMargin,
+                metrics.CardWidth,
+                metrics.CardHeight));
+        }
+        return SnapCalculator.Snap(cardRect, others, WorkArea, disableSnap);
+    }
+
+    // ---------------------------------------------------------------------
+    // v1.6.0 需求 3：卡片之间互斥，不允许重叠。
+    // 判定与推挤都交给纯计算器 CardOverlapResolver，这里只负责收集矩形与回写坐标。
+    // ---------------------------------------------------------------------
+
+    /// <summary>
+    /// 卡片允许放置的区域：工作区按 16 DIP 内缩，与拖动吸附使用的可见边距保持一致，
+    /// 避免“互斥钳制”与“吸附钳制”用两套边距互相拉锯。
+    /// </summary>
+    private Rect PlacementBounds
+    {
+        get
+        {
+            var area = WorkArea;
+            const double margin = SnapCalculator.WorkAreaMargin;
+            return new Rect(
+                area.Left + margin,
+                area.Top + margin,
+                Math.Max(1, area.Width - margin * 2),
+                Math.Max(1, area.Height - margin * 2));
+        }
+    }
+
+    /// <summary>
+    /// 除 <paramref name="moving"/> 之外的所有卡片窗口矩形（含名字行与 6 DIP 留白）。
+    /// 用窗口矩形而不是可见卡片矩形：名字在卡片下方，只比可见区域时两张卡的名字仍会叠在一起。
+    /// </summary>
+    private List<Rect> OtherCardRects(BigFolderModel? moving)
+    {
+        var rects = new List<Rect>(_config.Folders.Count);
+        foreach (var folder in _config.Folders)
+        {
+            if (moving is not null && ReferenceEquals(folder, moving)) continue;
+            var metrics = CardMetrics.Calculate(folder.Rows, folder.Columns, WorkArea,
+                folder.ShowName, folder.NameFontSize);
+            rects.Add(new Rect(folder.X, folder.Y, metrics.WindowWidth, metrics.WindowHeight));
+        }
+        return rects;
+    }
+
+    /// <summary>把候选窗口矩形约束到“不与任何其他卡片重叠、且在可见区域内”的位置。</summary>
+    private Rect ResolveCardRect(BigFolderModel moving, Rect proposed)
+        => CardOverlapResolver.Resolve(proposed, OtherCardRects(moving), PlacementBounds);
+
+    /// <summary>
+    /// 提交移动 / 改行列 / 新建之后，按模型当前坐标再解一次重叠并回写。
+    /// 改行列会让卡片变大，原本相邻的邻居可能被压住，所以这里不能只在移动时调用。
+    /// </summary>
+    private void ResolveFolderPlacement(BigFolderModel folder, string reason)
+    {
+        var metrics = CardMetrics.Calculate(folder.Rows, folder.Columns, WorkArea,
+            folder.ShowName, folder.NameFontSize);
+        var resolved = ResolveCardRect(folder,
+            new Rect(folder.X, folder.Y, metrics.WindowWidth, metrics.WindowHeight));
+        if (Math.Abs(resolved.X - folder.X) < 0.01 && Math.Abs(resolved.Y - folder.Y) < 0.01) return;
+
+        folder.X = resolved.X;
+        folder.Y = resolved.Y;
+        UpdateRelativePosition(folder);
+        LogService.Info($"卡片互斥：{reason}后“{folder.Name}”移动到 ({folder.X:0},{folder.Y:0})，避免与其他卡片重叠。");
+    }
+
+    /// <summary>
+    /// 启动 / 分辨率变化后按列表顺序逐张解除重叠：先出现的卡片保留原位，后面的让位。
+    /// 返回被挪动的卡片数量，便于写日志与决定是否落盘。
+    /// </summary>
+    private int ResolveAllOverlaps(string reason)
+    {
+        var placed = new List<Rect>(_config.Folders.Count);
+        int moved = 0;
+        foreach (var folder in _config.Folders)
+        {
+            var metrics = CardMetrics.Calculate(folder.Rows, folder.Columns, WorkArea,
+                folder.ShowName, folder.NameFontSize);
+            var rect = new Rect(folder.X, folder.Y, metrics.WindowWidth, metrics.WindowHeight);
+            var resolved = CardOverlapResolver.Resolve(rect, placed, PlacementBounds);
+            if (Math.Abs(resolved.X - folder.X) > 0.01 || Math.Abs(resolved.Y - folder.Y) > 0.01)
+            {
+                folder.X = resolved.X;
+                folder.Y = resolved.Y;
+                UpdateRelativePosition(folder);
+                moved++;
+                LogService.Info($"卡片互斥：{reason}后“{folder.Name}”移动到 ({folder.X:0},{folder.Y:0})。");
+            }
+            placed.Add(resolved);
+        }
+        return moved;
+    }
+
+    /// <summary>显示设置变化时把相对坐标重新映射到新的工作区，避免卡片留在屏幕外。</summary>
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        if (_exiting) return;
+        try
+        {
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_exiting) return;
+                RestoreRelativePositions();
+                foreach (var window in _windows)
+                {
+                    ClampFolderToWorkArea(window.Folder);
+                    window.Card.Rebuild();
+                    window.ApplyBounds();
+                }
+                // 分辨率变小后卡片可能被钳到同一处：重新解除重叠并让窗口跟上。
+                if (ResolveAllOverlaps("显示设置变化") > 0)
+                {
+                    foreach (var window in _windows)
+                        window.ApplyBounds();
+                    ScheduleSave();
+                }
+                _snapGuides?.HideGuides();
+                LogService.Info("显示设置变化：已重新钳制卡片位置。");
+            }), DispatcherPriority.Background);
+        }
+        catch (Exception ex)
+        {
+            LogService.Warn($"处理显示设置变化失败：{ex.GetType().Name}");
+        }
+    }
+
+    private void OnSnapGuidesChanged(double? verticalGuide, double? horizontalGuide)
+    {
+        if (verticalGuide is null && horizontalGuide is null)
+            _snapGuides?.HideGuides();
+        else
+            _snapGuides?.ShowGuides(verticalGuide, horizontalGuide, WorkArea);
+    }
+
+    private void OnMoveCommitted(BigFolderWindow window, BigFolderModel folder, double x, double y)
+    {
+        folder.X = x;
+        folder.Y = y;
+        ClampFolderToWorkArea(folder);
+        // 互斥兜底：拖动过程中已被约束，这里再解一次，确保任何路径（例如刚好卡在边界）也不重叠。
+        ResolveFolderPlacement(folder, "移动");
+        window.ApplyBounds();
+        _snapGuides?.HideGuides();
+        UpdateRelativePosition(folder);
+        ScheduleSave();
+    }
+
+    /// <summary>
+    /// Q8/N1：新配置同时记录相对工作区偏移。启动时优先用相对偏移回算，
+    /// 分辨率或任务栏变化后仍能把卡片放回可见区域；旧配置没有相对值时保持绝对坐标兼容。
+    /// </summary>
+    private void RestoreRelativePositions()
+    {
+        var area = WorkArea;
+        foreach (var folder in _config.Folders)
+        {
+            if (folder.RelativeX is double rx && folder.RelativeY is double ry &&
+                double.IsFinite(rx) && double.IsFinite(ry))
+            {
+                folder.X = area.Left + rx;
+                folder.Y = area.Top + ry;
+            }
+        }
+    }
+
+    private void UpdateRelativePosition(BigFolderModel folder)
+    {
+        var area = WorkArea;
+        folder.MonitorDevice ??= "PRIMARY";
+        folder.RelativeX = folder.X - area.Left;
+        folder.RelativeY = folder.Y - area.Top;
+    }
+
+    private void ActivateItem(BigFolderModel folder, IconReference item)
+    {
+        if (_launch is null) return;
+        if (_launch.TryActivate(folder, item))
+        {
+            // v1.13.4：启动已提交，展开面板应当自动收回去——用户的视线已经
+            // 离开面板转向启动的应用，面板继续挡着桌面只会碍事。
+            // 只收展开面板：卡片本身是常驻桌面，双击图标后不该消失。
+            if (_panel?.IsOpen == true && ReferenceEquals(_panel.OperatingFolder, folder))
+                _panel.HidePanel();
+            return;
+        }
+        RefreshWindow(folder);
+        ScheduleSave();
+    }
+
+    private void AddFiles(BigFolderModel folder, string[] files)
+    {
+        if (_references is null) return;
+        if (_config.Locked)
+        {
+            LogService.Info("大文件夹已锁定，忽略拖入。");
+            return;
+        }
+
+        // 功能 4：条目真正加入后才收纳（移入保管库）；onAdded 避免“移动成功但引用被拒绝”。
+        // onSkipped 把被拒绝的路径与原因写进日志，满足“不得静默跳过”。
+        int added = _references.AddPaths(folder, files,
+            item => StoreItem(folder, item),
+            (path, reason) => LogService.Warn($"跳过拖入项：{path}；原因：{reason}"));
+        if (added <= 0) return;
+        RefreshWindow(folder);
+        RebuildWatchers();
+        _panel?.Refresh();
+        ScheduleSave();
+        LogService.Info($"添加 {added} 个引用到大文件夹“{folder.Name}”。");
+    }
+
+    /// <summary>
+    /// 把新加入的条目收纳进保管库（真实移动文件，桌面图标因此必然消失）。
+    /// 非桌面目录的条目、跨卷条目、无写权限的公共桌面条目会退化为“引用 + 隐藏属性”，
+    /// 并在日志里写明原因，不静默当作已隐藏。
+    /// </summary>
+    private void StoreItem(BigFolderModel folder, IconReference item)
+    {
+        if (_vault is null) return;
+
+        if (_vault.TryStore(folder, item, out var error))
+            return;
+
+        if (!DesktopIconService.IsOnDesktop(item.SourcePath))
+        {
+            // 从资源管理器其他目录拖入：只登记引用，不动用户文件（A3）。
+            item.Storage = ItemStorage.Reference;
+            LogService.Info($"非桌面条目保持纯引用：{item.SourcePath}");
+            return;
+        }
+
+        item.Storage = ItemStorage.Reference;
+        LogService.Warn($"无法收纳到保管库（{error}），退化为隐藏属性：{item.SourcePath}");
+        if (!TryHideFallback(item))
+            LogService.Warn($"该条目在本机无法隐藏，桌面仍会显示：{item.SourcePath}");
+    }
+
+    /// <summary>
+    /// 退化隐藏：仅在“不显示隐藏文件”的资源管理器设置下有效。
+    /// 返回 false 表示用户开了“显示隐藏文件”或没有写权限，图标只会变淡/仍在。
+    /// </summary>
+    private bool TryHideFallback(IconReference item)
+    {
+        if (_desktopIcons?.TryHideItem(item) != true) return false;
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
+            if (key?.GetValue("Hidden") is int hidden && hidden == 1)
+            {
+                LogService.Warn("检测到“显示隐藏的文件”已开启：退化隐藏的图标只会变淡而不会消失（保管库收纳不受影响）。");
+                return false;
+            }
+        }
+        catch { }
+        return true;
+    }
+
+    /// <summary>
+    /// 功能 4：把条目“取出”大文件夹。
+    /// 保管库条目会先把文件移回桌面，再从视图移除；纯引用条目只恢复隐藏属性。
+    /// 拖出松手与右键“从大文件夹移除”共用此逻辑。
+    ///
+    /// 注意：这里不再对桌面文件发起 OLE 复制拖放，所以不会再弹出
+    /// “源文件名与目标文件名相同”的系统提示（原实现在把 .lnk 拖回桌面时必然触发）。
+    /// </summary>
+    private void OnItemDraggedOut(BigFolderModel folder, IconReference item)
+        => TakeOutItem(folder, item, "拖出");
+
+    /// <summary>失效引用被移除时恢复桌面图标，避免文件“消失”但大文件夹也不再显示。</summary>
+    private void OnReferenceRemoved(IconReference item)
+    {
+        if (item.Storage == ItemStorage.Vault)
+        {
+            // 失效的保管库条目也要把文件尽力移回桌面，不能让文件留在保管库里失联。
+            _vault?.TryRestore(item, keepStorage: false, out _);
+            return;
+        }
+        _desktopIcons?.TryRestoreItem(item);
+    }
+
+    /// <summary>
+    /// 取出实现：先还原文件，再移除条目。
+    /// 还原失败时保留条目，避免文件留在保管库而视图里再也找不到。
+    /// </summary>
+    private void TakeOutItem(BigFolderModel folder, IconReference item, string reason)
+    {
+        if (_config.Locked) return;
+        if (!folder.Items.Contains(item)) return;
+
+        if (item.Storage == ItemStorage.Vault)
+        {
+            var error = "保管库服务未初始化";
+            if (_vault is null || !_vault.TryRestore(item, keepStorage: false, out error))
+            {
+                LogService.Warn($"取出失败，条目已保留：{item.DisplayName}；{error}");
+                MessageBox.Show(
+                    $"无法把“{item.DisplayName}”移回桌面，条目已保留。\n\n原因：{error}\n\n" +
+                    "文件仍在保管库中，未丢失；请检查目标目录权限后重试。",
+                    "取出失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+        }
+        else
+        {
+            // 纯引用条目：只恢复本程序设置的隐藏属性，文件本来就在原处。
+            _desktopIcons?.TryRestoreItem(item);
+        }
+
+        folder.Items.Remove(item);
+        folder.NotifyItemsChanged();
+        RefreshWindow(folder);
+        RebuildWatchers();
+        _panel?.Refresh();
+        ScheduleSave();
+        LogService.Info($"{reason}并还原到桌面：{item.DisplayName}");
+    }
+
+    /// <summary>
+    /// 懒创建展开面板并只做一次事件接线。
+    /// 面板是常驻但绝大多数时间隐藏的重型窗口，启动即创建会白白占用内存，
+    /// 因此推迟到用户第一次单击卡片时才真正建出来（锁定状态按当前配置下发）。
+    /// </summary>
+    private ExpandedPanelWindow EnsurePanel()
+    {
+        if (_panel is not null) return _panel;
+
+        var panel = new ExpandedPanelWindow();
+        panel.SetLocked(_config.Locked);
+        panel.ApplyIconMask(_config.IconMask);
+        panel.ItemActivated += ActivateItem;
+        panel.ItemContextMenuRequested += ShowItemMenu;
+        panel.FilesDropped += AddFiles;
+        panel.ItemDraggedOut += OnItemDraggedOut;
+        // v1.7.0：展开视图内拖动排序后，Items 顺序变了，需要落盘。
+        panel.OrderChanged += _ => ScheduleSave();
+        // v1.12.1：面板是一整屏的重型窗口（含全屏层与背景位图），收起后长期占着内存没有意义。
+        // 先保留 30 秒应对“收起又立刻展开”，之后彻底关闭并置空，下次展开按需重建。
+        panel.IsVisibleChanged += (_, _) => OnPanelVisibilityChanged(panel);
+        _panel = panel;
+        LogService.Info("展开面板首次创建。");
+        return panel;
+    }
+
+    private void OpenPanel(BigFolderModel folder)
+    {
+        if (_icons is null) return;
+        if (_references is not null)
+        {
+            int removed = _references.RemoveInvalid(folder);
+            if (removed > 0)
+            {
+                RefreshWindow(folder);
+                ScheduleSave();
+                RebuildWatchers();
+            }
+        }
+        // v1.5.0：把被点击卡片的屏幕矩形传给面板，用作展开动效的缩放定点
+        // （取卡片远离屏幕中心的那一角）。找不到窗口时面板会退回自身的远角。
+        var owner = _windows.FirstOrDefault(w => ReferenceEquals(w.Folder, folder));
+        LogService.Info($"展开：{folder.Name}（{folder.Items.Count} 项）");
+        // v1.8.0：按卡片所在显示器取几何（整屏/工作区/DPI/刷新率），
+        // 不再固定用主显示器工作区——副屏或不同缩放比例下会错位。
+        var display = DisplayGeometry.ForWindow(owner?.Handle ?? IntPtr.Zero);
+        EnsurePanel().ShowFor(folder, _icons, display, owner?.GetCardBounds(),
+            _config.PanelBlurRadius, _config.BlurTaskbar);
+    }
+
+    private void OnOutsideClicked()
+    {
+        _tray?.CloseMenu();
+        if (_panel?.IsOpen == true)
+            _panel.HidePanel();
+    }
+
+    private void ToggleCards() => SetCardsVisible(!_cardsVisible);
+
+    private void SetCardsVisible(bool visible)
+    {
+        _cardsVisible = visible;
+        if (!visible) _panel?.HidePanel();
+        if (visible && _windows.Count == 0) CreateAllWindows();
+        foreach (var window in _windows)
+            window.SetVisible(visible);
+    }
+
+    private void CreateFolder(bool selectName, Point? position = null)
+    {
+        if (_configService is null) return;
+        var metrics = CardMetrics.Calculate(3, 3, WorkArea, _config.ShowNames, _config.NameFontSize);
+        var target = position ?? FindFreePosition(metrics);
+        var folder = new BigFolderModel
+        {
+            Name = "新建大文件夹",
+            Rows = 3,
+            Columns = 3,
+            X = target.X,
+            Y = target.Y,
+            ShowName = _config.ShowNames,
+            NameFontSize = _config.NameFontSize,
+            NameFontFamily = _config.NameFontFamily
+        };
+        ClampFolderToWorkArea(folder);
+        UpdateRelativePosition(folder);
+        _config.Folders.Add(folder);
+        // 新建位置通常已经避开邻居；万一空位计算失败（桌面被占满）这里再兜一次。
+        ResolveFolderPlacement(folder, "新建");
+        _cardsVisible = true;
+        foreach (var existing in _windows) existing.SetVisible(true);
+        CreateWindow(folder);
+        ScheduleSave();
+        RebuildWatchers();
+
+        if (selectName)
+        {
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                var window = _windows.FirstOrDefault(w => ReferenceEquals(w.Folder, folder));
+                if (window is null) return;
+                // 修复 3：先让卡片窗口拿到键盘焦点，重命名编辑框才能真正获得输入焦点；
+                // 否则编辑框会一直停在名字上（看起来像一层半透明背景）。
+                window.ActivateForInput();
+                window.Card.SetNameSelected(true);
+                ClearOtherSelections(folder);
+                window.Card.BeginRename();
+            }), DispatcherPriority.Loaded);
+        }
+        LogService.Info("已创建新的大文件夹。");
+    }
+
+    /// <summary>
+    /// F4：桌面右键菜单执行时鼠标仍在点击位置；取当前光标并换算成 DIP，
+    /// 让新建卡片中心对齐右键位置，而不是固定落在“第一个空位”。
+    /// </summary>
+    private void CreateFolderAtCursor(bool selectName)
+    {
+        var cursor = GetCursorPositionDip();
+        var metrics = CardMetrics.Calculate(3, 3, WorkArea, _config.ShowNames, _config.NameFontSize);
+        var position = new Point(cursor.X - metrics.WindowWidth / 2, cursor.Y - metrics.WindowHeight / 2);
+        CreateFolder(selectName, position);
+    }
+
+    private static Point GetCursorPositionDip()
+    {
+        try
+        {
+            if (NativeMethods.GetCursorPos(out var point))
+            {
+                // 以系统 DPI 换算主屏/同 DPI 桌面；不同 DPI 的副屏由后续窗口定位再次校正。
+                double scale = Math.Max(1.0, NativeMethods.GetDpiForSystem() / 96.0);
+                return new Point(point.X / scale, point.Y / scale);
+            }
+        }
+        catch { }
+        var area = SystemParameters.WorkArea;
+        return new Point(area.Left + area.Width / 2, area.Top + area.Height / 2);
+    }
+
+    private Point FindFreePosition(CardMetrics metrics)
+    {
+        var area = WorkArea;
+        const double gap = 24;
+        double startX = area.Left + gap;
+        double startY = area.Top + gap;
+        double maxX = area.Right - metrics.WindowWidth - gap;
+        double maxY = area.Bottom - metrics.WindowHeight - gap;
+
+        for (double y = startY; y <= maxY; y += metrics.WindowHeight + gap)
+        {
+            for (double x = startX; x <= maxX; x += metrics.WindowWidth + gap)
+            {
+                var candidate = new Rect(x, y, metrics.WindowWidth, metrics.WindowHeight);
+                bool overlap = _config.Folders.Any(f =>
+                {
+                    var m = CardMetrics.Calculate(f.Rows, f.Columns, WorkArea, f.ShowName, f.NameFontSize);
+                    var r = new Rect(f.X, f.Y, m.WindowWidth, m.WindowHeight);
+                    r.Inflate(8, 8);
+                    return r.IntersectsWith(candidate);
+                });
+                if (!overlap) return new Point(x, y);
+            }
+        }
+        return new Point(Math.Max(area.Left + 24, startX), Math.Max(area.Top + 24, startY));
+    }
+
+    private void ShowFolderMenu(BigFolderModel folder)
+    {
+        var window = _windows.FirstOrDefault(w => ReferenceEquals(w.Folder, folder));
+        if (window is null) return;
+        bool locked = _config.Locked;
+        var menu = new ContextMenu { StaysOpen = false };
+        menu.SetResourceReference(FrameworkElement.StyleProperty, "TrayContextMenuStyle");
+
+        var rename = new MenuItem { Header = "重命名", IsEnabled = !locked };
+        rename.Click += (_, _) =>
+        {
+            window.Card.SetNameSelected(true);
+            ClearOtherSelections(folder);
+            window.Card.BeginRename();
+        };
+        menu.Items.Add(rename);
+
+        var expand = new MenuItem { Header = "展开全部", IsEnabled = folder.Items.Count > 0 };
+        expand.Click += (_, _) => OpenPanel(folder);
+        menu.Items.Add(expand);
+
+        menu.Items.Add(new Separator());
+        var names = new MenuItem
+        {
+            Header = UiText.ShowFolderName,
+            IsCheckable = true,
+            IsChecked = folder.ShowName,
+            IsEnabled = !locked
+        };
+        MenuSwitch.SetIsSwitch(names, true);
+        names.Click += (_, _) =>
+        {
+            folder.ShowName = !folder.ShowName;
+            window.Card.Rebuild();
+            window.ApplyBounds();
+            _panel?.Refresh();
+            ScheduleSave();
+        };
+        menu.Items.Add(names);
+
+        var sizes = new MenuItem { Header = UiText.NameSizeMenu, IsEnabled = !locked };
+        MenuValue.SetValue(sizes, $"{folder.NameFontSize:0} pt");
+        foreach (var size in NameStyle.FontSizeChoices)
+        {
+            var item = new MenuItem
+            {
+                Header = $"{size:0} pt",
+                IsCheckable = true,
+                IsChecked = Math.Abs(folder.NameFontSize - size) < 0.1
+            };
+            var captured = size;
+            item.Click += (_, _) =>
+            {
+                folder.NameFontSize = captured;
+                window.Card.Rebuild();
+                window.ApplyBounds();
+                ScheduleSave();
+            };
+            sizes.Items.Add(item);
+        }
+        menu.Items.Add(sizes);
+
+        var fonts = new MenuItem { Header = UiText.NameFontMenu, IsEnabled = !locked };
+        MenuValue.SetValue(fonts, folder.NameFontFamily);
+        foreach (var font in (_theme?.GetFontChoices() ?? Array.Empty<string>()).Take(14))
+        {
+            var item = new MenuItem
+            {
+                Header = font,
+                IsCheckable = true,
+                IsChecked = string.Equals(font, folder.NameFontFamily, StringComparison.OrdinalIgnoreCase)
+            };
+            var captured = font;
+            item.Click += (_, _) =>
+            {
+                folder.NameFontFamily = captured;
+                window.Card.Rebuild();
+                window.ApplyBounds();
+                ScheduleSave();
+            };
+            fonts.Items.Add(item);
+        }
+        menu.Items.Add(fonts);
+
+        menu.Items.Add(new Separator());
+        var create = new MenuItem { Header = UiText.NewFolder };
+        create.Click += (_, _) => CreateFolder(selectName: true);
+        menu.Items.Add(create);
+
+        var refresh = new MenuItem { Header = "刷新引用" };
+        refresh.Click += (_, _) => RefreshReferences();
+        menu.Items.Add(refresh);
+
+        var delete = new MenuItem { Header = "删除此大文件夹…", IsEnabled = !locked };
+        delete.Click += (_, _) => DeleteFolder(folder);
+        menu.Items.Add(delete);
+
+        // v1.10.0：开关轨道色 / 单选项选中底色统一下发（弹出层里 DynamicResource 不可靠）。
+        MenuSwitch.ApplyVisuals(menu);
+
+        menu.Placement = PlacementMode.MousePoint;
+        menu.IsOpen = true;
+    }
+
+    /// <summary>
+    /// 功能 3：图标右键菜单 = 本程序命令 + 该条目原本的 Windows 右键菜单项。
+    /// 两者放进同一个原生 HMENU（自定义 id 从 0x9001 起，避开 Shell 的 1..0x7FFF），
+    /// 用户不再需要再点一级“Windows 右键菜单（更多）”子菜单。
+    /// 原生菜单建立失败时回退纯 WPF 菜单，保证功能不退化。
+    /// </summary>
+    private void ShowItemMenu(BigFolderModel folder, IconReference item, Point _)
+    {
+        const int cmdOpen = 0x9001;
+        const int cmdReveal = 0x9002;
+        const int cmdRemove = 0x9003;
+
+        if (!NativeMethods.GetCursorPos(out var point))
+        {
+            ShowItemMenuFallback(folder, item);
+            return;
+        }
+
+        var topCommands = new List<ShellMenuCommand>
+        {
+            new(cmdOpen, "打开"),
+            new(cmdReveal, "在资源管理器中显示")
+        };
+        var bottomCommands = _config.Locked
+            ? null
+            : new List<ShellMenuCommand> { new(cmdRemove, UiText.RemoveItem) };
+
+        int choice = ShellContextMenu.Show(item.SourcePath, point.X, point.Y, topCommands, bottomCommands);
+        switch (choice)
+        {
+            case ShellContextMenu.ResultFailed:
+                LogService.Warn("原生右键菜单不可用，回退 WPF 菜单。");
+                ShowItemMenuFallback(folder, item);
+                break;
+            case cmdOpen:
+                ActivateItem(folder, item);
+                break;
+            case cmdReveal:
+                _launch?.RevealInExplorer(item);
+                break;
+            case cmdRemove:
+                RemoveItemFromFolder(folder, item);
+                break;
+        }
+    }
+
+    /// <summary>功能 4：右键“从大文件夹移除”等同于取出，文件会回到桌面。</summary>
+    private void RemoveItemFromFolder(BigFolderModel folder, IconReference item)
+        => TakeOutItem(folder, item, "移除");
+
+    /// <summary>原生菜单建立失败时的兜底菜单：只包含本程序自己的命令。</summary>
+    private void ShowItemMenuFallback(BigFolderModel folder, IconReference item)
+    {
+        var menu = new ContextMenu { StaysOpen = false };
+        menu.SetResourceReference(FrameworkElement.StyleProperty, "TrayContextMenuStyle");
+
+        var open = new MenuItem { Header = "打开" };
+        open.Click += (_, _) => ActivateItem(folder, item);
+        menu.Items.Add(open);
+
+        var reveal = new MenuItem { Header = "在资源管理器中显示" };
+        reveal.Click += (_, _) => _launch?.RevealInExplorer(item);
+        menu.Items.Add(reveal);
+
+        menu.Items.Add(new Separator());
+        var remove = new MenuItem
+        {
+            Header = "从大文件夹移除",
+            IsEnabled = !_config.Locked
+        };
+        remove.Click += (_, _) => RemoveItemFromFolder(folder, item);
+        menu.Items.Add(remove);
+
+        menu.Placement = PlacementMode.MousePoint;
+        menu.IsOpen = true;
+    }
+
+    private void DeleteFolder(BigFolderModel folder)
+    {
+        if (_config.Locked)
+        {
+            LogService.Info("大文件夹已锁定，忽略删除。");
+            return;
+        }
+        var result = MessageBox.Show(
+            UiText.DeleteConfirm(folder.Name),
+            UiText.DeleteTitle, MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No);
+        if (result != MessageBoxResult.Yes) return;
+
+        // 功能 4：删除视图前必须把保管库里的文件移回桌面，并恢复旧的隐藏属性条目，
+        // 否则文件会留在保管库里失联。
+        int restored = _vault?.RestoreFolder(folder) ?? 0;
+        _desktopIcons?.RestoreAllItems(new[] { folder });
+        if (restored > 0)
+            LogService.Info($"删除视图前已还原 {restored} 个条目到桌面。");
+
+        var window = _windows.FirstOrDefault(w => ReferenceEquals(w.Folder, folder));
+        if (window is not null)
+        {
+            _windows.Remove(window);
+            window.Dispose();
+        }
+        _config.Folders.Remove(folder);
+        if (_panel?.OperatingFolder == folder) _panel.HidePanel();
+        RebuildWatchers();
+        ScheduleSave();
+    }
+
+    private void ToggleAllNames()
+    {
+        if (_config.Locked)
+        {
+            LogService.Info("大文件夹已锁定，忽略文件夹名字显示切换。");
+            return;
+        }
+        bool allVisible = _config.Folders.Count > 0 && _config.Folders.All(f => f.ShowName);
+        foreach (var folder in _config.Folders)
+            folder.ShowName = !allVisible;
+        _config.ShowNames = !allVisible;
+        RefreshAllCards();
+        ScheduleSave();
+    }
+
+    private void SetAllNameSize(double size)
+    {
+        if (_config.Locked)
+        {
+            LogService.Info("大文件夹已锁定，忽略命名大小调整。");
+            return;
+        }
+        size = NameStyle.Clamp(size);
+        _config.NameFontSize = size;
+        foreach (var folder in _config.Folders) folder.NameFontSize = size;
+        RefreshAllCards();
+        ScheduleSave();
+        LogService.Info($"所有大文件夹命名大小：{size:0}pt");
+    }
+
+    /// <summary>功能 5：托盘“显示图标名字”，全局即时生效并持久化。</summary>
+    private void ToggleAllItemNames()
+    {
+        if (_config.Locked)
+        {
+            LogService.Info("大文件夹已锁定，忽略图标名字切换。");
+            return;
+        }
+        _config.ShowItemNames = !_config.ShowItemNames;
+        foreach (var window in _windows)
+            window.SetShowItemNames(_config.ShowItemNames);
+        ScheduleSave();
+        LogService.Info($"大文件夹内图标名字：{(_config.ShowItemNames ? "显示" : "隐藏")}");
+    }
+
+    /// <summary>
+    /// 功能 6：托盘“锁定所有大文件夹”。锁定期间禁止移动/缩放/重命名/删除/拖入拖出；
+    /// 仍允许打开图标、展开查看。状态持久化，重启后保持。
+    /// </summary>
+    private void ToggleLock()
+    {
+        _config.Locked = !_config.Locked;
+        foreach (var window in _windows)
+            window.SetLocked(_config.Locked);
+        _panel?.SetLocked(_config.Locked);
+        ScheduleSave();
+        LogService.Info($"所有大文件夹已{(_config.Locked ? "锁定" : "解锁")}。");
+    }
+
+    /// <summary>功能 7：托盘连续滑块调节名字黑色背景透明度；所有卡片即时刷新。</summary>
+    private void SetNameBackgroundOpacity(double opacity)
+    {
+        if (_config.Locked)
+        {
+            LogService.Info("大文件夹已锁定，忽略文字背景调节。");
+            return;
+        }
+        _config.NameBackgroundOpacity = Math.Clamp(
+            double.IsFinite(opacity) ? opacity : 0, 0, 1);
+        foreach (var window in _windows)
+            window.SetNameBackgroundOpacity(_config.NameBackgroundOpacity);
+        ScheduleSave();
+    }
+
+    private void SetAllNameFont(string font)
+    {
+        if (_config.Locked)
+        {
+            LogService.Info("大文件夹已锁定，忽略命名字体调整。");
+            return;
+        }
+        _config.NameFontFamily = font;
+        foreach (var folder in _config.Folders) folder.NameFontFamily = font;
+        RefreshAllCards();
+        ScheduleSave();
+        LogService.Info($"所有大文件夹命名字体：{font}");
+    }
+
+    /// <summary>N2：全局黑/白主题，切换后立即刷新所有卡片并持久化。</summary>
+    private void SetCardTheme(CardTheme theme)
+    {
+        _config.CardTheme = theme;
+        _theme?.SetCardTheme(theme);
+        // 修复 1：卡片在独立 HwndSource 中，收不到 Application.Resources 的变更通知，
+        // 必须把新调色板逐张下发；只靠 DynamicResource 会出现“只有新建卡片变色”。
+        var palette = _theme?.Palette;
+        foreach (var window in _windows)
+        {
+            if (palette is not null) window.SetTheme(palette);
+            else window.RefreshTheme();
+            window.ApplyBounds();
+        }
+        ScheduleSave();
+        LogService.Info($"卡片主题切换为：{theme}");
+    }
+
+    /// <summary>
+    /// v1.9.0（需求 9）：托盘“图标遮罩”切换。
+    ///
+    /// 遮罩只影响显示（OpacityMask），不动文件、不动布局，
+    /// 因此这里逐卡片下发即可，不需要重建窗口、也不需要重排位置。
+    /// </summary>
+    private void SetIconMask(IconMask mask)
+    {
+        _config.IconMask = mask;
+        foreach (var window in _windows)
+            window.SetIconMask(mask);
+        _panel?.ApplyIconMask(mask);
+        ScheduleSave();
+        LogService.Info($"图标遮罩：{IconMaskGeometry.DisplayName(mask)}");
+    }
+
+    /// <summary>
+    /// v1.10.0：壁纸变了（换图 / 幻灯片下一张 / 动态壁纸开局）。
+    ///
+    /// 三件事：丢掉壁纸派生的缓存 → 重新取色（自动壁纸取色主题）→ 每张卡片重铺背景。
+    /// 缓存里包含“桌面壁纸层截图”与按半径缓存的整屏模糊图，不清就会一直显示旧壁纸。
+    /// </summary>
+    private void OnWallpaperChanged()
+    {
+        BackdropService.InvalidateWallpaper();
+        _theme?.RefreshWallpaperColor();
+
+        // v1.13.6：壁纸取色不更新的根因就在这里——RefreshWallpaperColor 只重算了调色板
+        // 并写进 Application.Resources，但卡片是挂在独立 HwndSource 上的 UserControl，
+        // 收不到应用级资源的变更通知（见 SetCardTheme 的同一条注释）。
+        // 不逐张下发的话，卡片会一直停在旧壁纸的平均色上，直到下次切换主题/重启。
+        // 这里复用 SetCardTheme 的下发路径；壁纸变化不改变尺寸，不需要 ApplyBounds。
+        var palette = _theme?.Palette;
+        if (palette is not null)
+        {
+            foreach (var window in _windows)
+                window.SetTheme(palette);
+        }
+
+        if (_panel is { IsVisible: true })
+            _panel.RefreshBackdropFromWallpaper();
+        // 换壁纸会产生新的解码位图，旧图要等 GC 才走；空闲时顺手整理一次。
+        ScheduleMemoryTrim(TimeSpan.FromSeconds(2));
+        LogService.Info("壁纸已更新，大文件夹背景与主题取色已同步。");
+    }
+
+    // ---------------------------------------------------------------------
+    // v1.12.1：内存整理与展开面板回收
+    // ---------------------------------------------------------------------
+
+    /// <summary>
+    /// 安排一次“空闲内存整理”。多次调用只保留最后一次，避免连续操作时反复触发。
+    /// 面板正在展开时不整理——那会把正在渲染的背景位图换出，导致掉帧。
+    /// </summary>
+    private void ScheduleMemoryTrim(TimeSpan delay)
+    {
+        _trimTimer ??= new DispatcherTimer(DispatcherPriority.ApplicationIdle, Dispatcher);
+        _trimTimer.Stop();
+        _trimTimer.Interval = delay;
+        _trimTimer.Tick -= OnMemoryTrimTick;
+        _trimTimer.Tick += OnMemoryTrimTick;
+        _trimTimer.Start();
+    }
+
+    private void OnMemoryTrimTick(object? sender, EventArgs e)
+    {
+        _trimTimer?.Stop();
+        if (_panel?.IsOpen == true) return;
+        // ContextIdle：等这一轮布局/渲染/保存都结束，再压堆并交还工作集。
+        Dispatcher.BeginInvoke(new Action(() => MemoryService.Trim(collect: true)),
+            DispatcherPriority.ContextIdle);
+    }
+
+    /// <summary>面板显示/隐藏时启停“延迟回收”：隐藏 30 秒后仍没用就关闭它。</summary>
+    private void OnPanelVisibilityChanged(ExpandedPanelWindow panel)
+    {
+        if (panel.IsVisible)
+        {
+            _panelRecycleTimer?.Stop();
+            return;
+        }
+
+        // 收起时背景位图与瓦片已经释放，等动画结束做一次整理，内存立刻回落。
+        ScheduleMemoryTrim(TimeSpan.FromSeconds(3));
+
+        if (_panelRecycleTimer is null)
+        {
+            _panelRecycleTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
+            {
+                Interval = TimeSpan.FromSeconds(30)
+            };
+            _panelRecycleTimer.Tick += (_, _) =>
+            {
+                _panelRecycleTimer?.Stop();
+                RecyclePanel();
+            };
+        }
+        _panelRecycleTimer.Stop();
+        _panelRecycleTimer.Start();
+    }
+
+    /// <summary>
+    /// 关闭并丢弃已收起的展开面板。面板含整屏图层、图标瓦片与背景位图，
+    /// 对一个只在偶尔展开的程序来说，长期驻留没有收益；下次单击卡片会按需重建（约 100ms）。
+    /// </summary>
+    private void RecyclePanel()
+    {
+        var panel = _panel;
+        if (panel is null || panel.IsVisible) return;
+        _panel = null;
+        try { panel.CloseForExit(); }
+        catch (Exception ex) { LogService.Warn($"回收展开面板失败：{ex.GetType().Name}"); }
+        LogService.Info("展开面板已回收（下次展开时重建）。");
+        // 窗口销毁后，WPF 还要跑完一轮 Dispatcher 才会真正断开 HwndSource/渲染目标，
+        // 因此延后一点再压堆，否则会“看到”一堆马上就会失效的对象而不去回收。
+        ScheduleMemoryTrim(TimeSpan.FromSeconds(2));
+    }
+
+    /// <summary>
+    /// v1.8.0：托盘“卡片圆角弧度”滑块。0 = 直角，1 = 当前皮肤的标准圆角。
+    /// 圆角不改变卡片尺寸，所以只重下色调色板并重绘，不需要重排窗口。
+    /// </summary>
+    private void SetCornerRadiusScale(double scale)
+    {
+        _config.CornerRadiusScale = AppearanceLimits.ClampCornerScale(scale);
+        _theme?.SetCornerRadiusScale(_config.CornerRadiusScale);
+        var palette = _theme?.Palette;
+        foreach (var window in _windows)
+        {
+            if (palette is not null) window.SetTheme(palette);
+            // 阴影窗口的圆角遮罩也要跟着改，否则直角卡片下面会留一圈圆角阴影。
+            window.ApplyBounds();
+        }
+        ScheduleSave();
+        double radius = AppearanceLimits.StandardCornerRadius * _config.CornerRadiusScale;
+        LogService.Info($"卡片圆角：{_config.CornerRadiusScale:P0}（≈{radius:0.#} DIP）");
+    }
+
+    /// <summary>v1.8.0：托盘“展开背景模糊半径”滑块（0–30 DIP）。视图开着时立刻重建背景。</summary>
+    private void SetPanelBlurRadius(double radius)
+    {
+        _config.PanelBlurRadius = AppearanceLimits.ClampBlurRadius(radius);
+        _panel?.ApplyBlurSettings(_config.PanelBlurRadius, _config.BlurTaskbar);
+        ScheduleSave();
+        LogService.Info($"展开背景模糊半径：{_config.PanelBlurRadius:0.#} DIP");
+    }
+
+    /// <summary>v1.8.0：是否连任务栏一起模糊。</summary>
+    private void ToggleBlurTaskbar()
+    {
+        _config.BlurTaskbar = !_config.BlurTaskbar;
+        _panel?.ApplyBlurSettings(_config.PanelBlurRadius, _config.BlurTaskbar);
+        ScheduleSave();
+        LogService.Info($"展开时任务栏：{(_config.BlurTaskbar ? "与桌面一起模糊" : "保持清晰（整屏背景仍是一次模糊）")}");
+    }
+
+    /// <summary>N3：托盘“文件夹阴影”开关；逐窗口释放/创建阴影资源。</summary>
+    private void ToggleShadow()
+    {
+        _config.ShowShadow = !_config.ShowShadow;
+        foreach (var window in _windows)
+            window.SetShadowEnabled(_config.ShowShadow);
+        ScheduleSave();
+        LogService.Info($"文件夹阴影：{(_config.ShowShadow ? "开" : "关")}");
+    }
+
+    private void ToggleStartup()
+    {
+        if (_startup is null) return;
+        _startup.SetEnabled(!_startup.IsEnabled, _executablePath);
+        _config.StartWithWindows = _startup.IsEnabled;
+        ScheduleSave();
+    }
+
+    private void RefreshReferences()
+    {
+        if (_references is null) return;
+        int removed = _references.RemoveInvalidAll(_config.Folders);
+        RefreshAllCards();
+        RebuildWatchers();
+        _panel?.Refresh();
+        if (removed > 0) LogService.Info($"手动刷新：移除 {removed} 个失效引用。");
+        ScheduleSave();
+    }
+
+    private void OnReferencesMayChanged()
+    {
+        if (_references is null) return;
+        int removed = _references.RemoveInvalidAll(_config.Folders);
+        RefreshAllCards();
+        RebuildWatchers();
+        _panel?.Refresh();
+        if (removed > 0)
+        {
+            LogService.Info($"文件监听：移除 {removed} 个失效引用。");
+            ScheduleSave();
+        }
+    }
+
+    private void RefreshWindow(BigFolderModel folder)
+    {
+        var window = _windows.FirstOrDefault(w => ReferenceEquals(w.Folder, folder));
+        if (window is null) return;
+        window.Card.Rebuild();
+        window.ApplyBounds();
+    }
+
+    private void RefreshAllCards()
+    {
+        foreach (var window in _windows)
+        {
+            window.Card.Rebuild();
+            window.ApplyBounds();
+        }
+    }
+
+    private void RebuildWatchers()
+    {
+        _watcher?.Rebuild(_config.Folders);
+    }
+
+    private void ScheduleSave()
+    {
+        if (_exiting) return;
+        _saveTimer?.Stop();
+        _saveTimer?.Start();
+    }
+
+    private void SaveNow()
+    {
+        // 保存前把绝对坐标转换成工作区相对偏移，满足 Q8 的“相对坐标持久化”。
+        foreach (var folder in _config.Folders)
+            UpdateRelativePosition(folder);
+        _configService?.Save(_config);
+    }
+
+    private void OnExplorerRestarted()
+    {
+        // 卡片是独立顶层工具窗口，不随 Explorer 重启销毁；只刷新图标缓存和托盘。
+        LogService.Info("检测到 Explorer 重启：刷新图标缓存，卡片窗口保持。");
+        foreach (var folder in _config.Folders)
+            foreach (var item in folder.Items)
+                item.Icon = null;
+        RefreshAllCards();
+    }
+
+    private void OnIpcCommand(string command)
+    {
+        switch (command)
+        {
+            case "new-folder":
+                CreateFolder(selectName: true);
+                break;
+            case "new-folder-at-cursor":
+                CreateFolderAtCursor(selectName: true);
+                break;
+            case "toggle":
+                ToggleCards();
+                break;
+            case "activate":
+                SetCardsVisible(true);
+                // v1.13.0：再次双击 exe 时单实例会把命令转发到这里——
+                // 对用户来说这就是“又手动启动了一次”，同样给一次托盘提示。
+                if (_config.ShowLaunchToast)
+                    LaunchToastWindow.ShowToast(() => _tray?.ShowMenuAtCursor());
+                break;
+            case "expand":
+                var first = _config.Folders.FirstOrDefault();
+                if (first is not null) OpenPanel(first);
+                break;
+            case "shutdown":
+                ExitApplication();
+                break;
+        }
+    }
+
+    private void ExitApplication()
+    {
+        if (_exiting) return;
+        _exiting = true;
+        LogService.Info("开始退出流程。");
+        try
+        {
+            // 托盘菜单里点“退出”时弹出菜单可能仍在收尾：先收起菜单，
+            // 再做保管库还原与窗口销毁，避免弹出窗口与卡片窗口在同一轮消息循环里互相打断。
+            try { _tray?.CloseMenu(); } catch { }
+            // v1.13.0：启动提示可能还挂在托盘上方，先收掉再退出，免得留下一个孤儿窗口。
+            LaunchToastWindow.CloseCurrent();
+            _saveTimer?.Stop();
+            // 功能 1/4：退出前必须恢复所有桌面可见性，否则文件会在桌面“消失”。
+            // 保管库条目全部移回桌面（程序不在时用户仍要看到自己的图标），
+            // keepStorage=true 只保留“应收纳”标记，下次启动由 Reconcile 重新收纳；
+            // 旧的隐藏属性条目按 keepFlag=true 只恢复属性、保留标记。
+            int restored = _vault?.RestoreAll(_config.Folders, keepStorage: true) ?? 0;
+            if (restored > 0)
+                LogService.Info($"退出前已从保管库还原 {restored} 个条目到桌面。");
+            _desktopIcons?.RestoreAllItems(_config.Folders, keepFlag: true);
+            SaveNow();
+            _interaction?.Dispose();
+            _interaction = null;
+            if (_displayChangeSubscribed)
+            {
+                try { SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; } catch { }
+                _displayChangeSubscribed = false;
+            }
+            _tray?.Dispose();
+            _tray = null;
+            // v1.10.0：先停取帧，再销毁卡片窗口——否则定时器可能对着已释放的窗口刷新背景。
+            _wallpaper?.Dispose();
+            _wallpaper = null;
+            _ipc?.Dispose();
+            _ipc = null;
+            _panel?.CloseForExit();
+            _panel = null;
+            _snapGuides?.Dispose();
+            _snapGuides = null;
+            foreach (var window in _windows.ToArray())
+                window.Dispose();
+            _windows.Clear();
+            _watcher?.Dispose();
+            _watcher = null;
+            _icons?.Dispose();
+            _icons = null;
+            _theme?.Dispose();
+            _theme = null;
+            _singleInstance?.Dispose();
+            _singleInstance = null;
+            if (_oleInitialized)
+            {
+                NativeMethods.OleUninitialize();
+                _oleInitialized = false;
+            }
+        }
+        catch (Exception ex)
+        {
+            LogService.Error("退出清理时发生异常。", ex);
+        }
+        finally
+        {
+            LogService.Info("退出清理完成，正在结束进程。");
+            Shutdown(0);
+            ScheduleForcedExit();
+        }
+    }
+
+    /// <summary>
+    /// 退出兜底（修复：托盘菜单退出后任务管理器仍能看到残留进程）。
+    ///
+    /// 背景：WPF 在「从弹出菜单的 Click 里结束消息循环」这类时序下，偶尔会留下一个
+    /// 既没有窗口、也没有托盘图标的空壳进程。仅调用 <see cref="Application.Shutdown"/>
+    /// 并不能保证进程一定结束（它只负责关调度器，进程还取决于是否有非后台线程存活）。
+    ///
+    /// 处理：正常路径下进程会在几百毫秒内消失，本看门狗线程随进程一起结束；
+    /// 若 3 秒后进程仍然存活，说明消息循环没有干净退出，直接强制结束，
+    /// 保证「点退出就真的退出」。此时配置已保存、保管库已还原，不会丢数据。
+    /// </summary>
+    private static void ScheduleForcedExit()
+    {
+        try
+        {
+            var watchdog = new Thread(() =>
+            {
+                try { Thread.Sleep(3000); }
+                catch (ThreadInterruptedException) { return; }
+
+                LogService.Warn("退出兜底：3 秒后进程仍存活，强制结束以避免残留进程。");
+                Environment.Exit(0);
+            })
+            {
+                IsBackground = true,
+                Name = "DesktopBigFolder.ExitWatchdog"
+            };
+            watchdog.Start();
+        }
+        catch (Exception ex)
+        {
+            LogService.Warn($"启动退出兜底线程失败：{ex.GetType().Name}");
+        }
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        if (!_exiting)
+        {
+            _exiting = true;
+            try
+            {
+                _saveTimer?.Stop();
+                _trimTimer?.Stop();
+                _panelRecycleTimer?.Stop();
+                // 兜底：即使未走 ExitApplication，也要把保管库条目与隐藏属性恢复，
+                // 否则进程结束时用户的桌面文件会“消失”。同样保留收纳标记。
+                _vault?.RestoreAll(_config.Folders, keepStorage: true);
+                _desktopIcons?.RestoreAllItems(_config.Folders, keepFlag: true);
+                SaveNow();
+                _interaction?.Dispose();
+                if (_displayChangeSubscribed)
+                {
+                    try { SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged; } catch { }
+                    _displayChangeSubscribed = false;
+                }
+                _tray?.Dispose();
+                _ipc?.Dispose();
+                _panel?.CloseForExit();
+                _snapGuides?.Dispose();
+                foreach (var window in _windows.ToArray()) window.Dispose();
+                _watcher?.Dispose();
+                _icons?.Dispose();
+                _theme?.Dispose();
+                _singleInstance?.Dispose();
+                if (_oleInitialized)
+                {
+                    NativeMethods.OleUninitialize();
+                    _oleInitialized = false;
+                }
+            }
+            catch (Exception ex)
+            {
+                LogService.Error("OnExit 清理异常。", ex);
+            }
+        }
+        base.OnExit(e);
+    }
+}

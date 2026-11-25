@@ -1,0 +1,1198 @@
+// 文件：src\DesktopBigFolder\Services\SelfTestRunner.cs
+// 说明：DesktopBigFolder 源码文件；具体职责、边界条件与安全约束见文件内类/方法中文注释。
+
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using DesktopBigFolder.Models;
+using DesktopBigFolder.Views;
+
+namespace DesktopBigFolder.Services;
+
+/// <summary>
+/// 无 UI 的自测入口（--selftest）。用于构建流水线验证 B1 边界、
+/// C4 尺寸约束、路径安全校验，以及 A3“只引用不修改源文件”的哈希自检。
+/// </summary>
+internal static class SelfTestRunner
+{
+    public static int Run(string logPath)
+    {
+        var lines = new List<string>();
+        int failures = 0;
+
+        void Check(string name, bool condition, string detail = "")
+        {
+            lines.Add($"{(condition ? "PASS" : "FAIL")}  {name}{(detail.Length > 0 ? "  " + detail : "")}");
+            if (!condition) failures++;
+        }
+
+        try
+        {
+            // ---- B1：M ≤ N ----
+            var l0 = GridLayoutCalculator.Calculate(3, 3, 0);
+            Check("3x3 M=0 空网格", l0.Cells.Count == 9 && l0.Cells.All(c => c.Kind == GridCellKind.Empty));
+            var l8 = GridLayoutCalculator.Calculate(3, 3, 8);
+            Check("3x3 M=8 前8大图标+末格留空", l8.VisibleLargeCount == 8 && l8.Cells[8].Kind == GridCellKind.Empty);
+            var l9 = GridLayoutCalculator.Calculate(3, 3, 9);
+            Check("3x3 M=9 九个大图标无缩略", l9.VisibleLargeCount == 9 && !l9.HasOverflow);
+
+            // ---- B1：M > N ----
+            var l10 = GridLayoutCalculator.Calculate(3, 3, 10);
+            Check("3x3 M=10 前8大+缩略2", l10.VisibleLargeCount == 8 && l10.ThumbnailItemCount == 2 &&
+                                           l10.Cells[8].ThumbnailIndices.SequenceEqual(new[] { 8, 9 }));
+            var l12 = GridLayoutCalculator.Calculate(3, 3, 12);
+            Check("3x3 M=12 前8大+缩略4", l12.VisibleLargeCount == 8 && l12.ThumbnailItemCount == 4 &&
+                                           l12.Cells[8].ThumbnailIndices.SequenceEqual(new[] { 8, 9, 10, 11 }));
+            var l13 = GridLayoutCalculator.Calculate(3, 3, 13);
+            Check("3x3 M=13 缩略仍为4且显示溢出", l13.ThumbnailItemCount == 4 && l13.HasOverflow);
+            // v1.13.5：缩略区确认保持 4 个（1.13.4 曾扩到 9，按用户要求回退；
+            // 真正的缺陷是小图标圆角被裁成直角，见 CreateThumbnailGroup 的盒尺寸修正）。
+            var l20 = GridLayoutCalculator.Calculate(3, 3, 20);
+            Check("v13.5 3x3 M=20 前8大+缩略4", l20.VisibleLargeCount == 8 && l20.ThumbnailItemCount == 4 &&
+                                           l20.Cells[8].ThumbnailIndices.SequenceEqual(new[] { 8, 9, 10, 11 }));
+
+            // ---- 1×2 / 2×1 边界 ----
+            var l12a = GridLayoutCalculator.Calculate(1, 2, 1);
+            Check("1x2 M=1 一大+空格", l12a.VisibleLargeCount == 1 && l12a.Cells[1].Kind == GridCellKind.Empty);
+            var l12b = GridLayoutCalculator.Calculate(1, 2, 2);
+            Check("1x2 M=2 两大无缩略", l12b.VisibleLargeCount == 2 && !l12b.HasOverflow);
+            var l12c = GridLayoutCalculator.Calculate(1, 2, 3);
+            Check("1x2 M=3 一大+缩略2", l12c.VisibleLargeCount == 1 && l12c.ThumbnailItemCount == 2 &&
+                                           l12c.Cells[1].ThumbnailIndices.SequenceEqual(new[] { 1, 2 }));
+            var l21 = GridLayoutCalculator.Calculate(2, 1, 3);
+            Check("2x1 M=3 一大+缩略2", l21.VisibleLargeCount == 1 && l21.ThumbnailItemCount == 2);
+
+            // ---- 6×6 边界 ----
+            var l36 = GridLayoutCalculator.Calculate(6, 6, 36);
+            Check("6x6 M=36 全部大图标", l36.VisibleLargeCount == 36 && !l36.HasOverflow);
+            var l40 = GridLayoutCalculator.Calculate(6, 6, 40);
+            Check("6x6 M=40 前35大+末格缩略4", l40.VisibleLargeCount == 35 && l40.ThumbnailItemCount == 4 &&
+                                                 l40.Cells[35].ThumbnailIndices.SequenceEqual(new[] { 35, 36, 37, 38 }));
+
+            // ---- 行优先编号 ----
+            bool rowMajor = true;
+            int expected = 0;
+            foreach (var cell in l40.Cells)
+            {
+                if (cell.Kind != GridCellKind.Large) continue;
+                if (cell.ItemIndex != expected++) { rowMajor = false; break; }
+            }
+            Check("行优先顺序 1..N-1", rowMajor);
+
+            // ---- 1×1 必须被拒绝 ----
+            bool rejected = false;
+            try { GridLayoutCalculator.Calculate(1, 1, 0); }
+            catch (ArgumentOutOfRangeException) { rejected = true; }
+            Check("1x1 被拒绝", rejected);
+
+            var derived = GridLayoutCalculator.DeriveSize(1, 1, 20, 0, 100, true, true);
+            Check("拖拽 1x1 自动扩为 1x2", derived.Rows * derived.Columns >= 2);
+
+            // ---- C4 尺寸约束 ----
+            var metrics3 = CardMetrics.Calculate(3, 3, new System.Windows.Rect(0, 0, 1920, 1040), false);
+            Check("C4 缩略小图标≤大图标50%", metrics3.ThumbnailSize <= metrics3.IconSize * 0.5 + 0.01);
+            Check("C4 缩略组不越出末格", metrics3.ThumbnailSize * 2 + 3 <= metrics3.CellSize - 6);
+            var metrics6 = CardMetrics.Calculate(6, 6, new System.Windows.Rect(0, 0, 1366, 728), false);
+            Check("6x6 在1366×768可用区不溢出", metrics6.CardWidth <= 1366 && metrics6.CardHeight <= 728);
+
+            // ---- v10：不同行列组合的圆角统一（以 3×3 为基准）----
+            var metrics2x2 = CardMetrics.Calculate(2, 2, new System.Windows.Rect(0, 0, 1920, 1040), false);
+            var metrics1x2 = CardMetrics.Calculate(1, 2, new System.Windows.Rect(0, 0, 1920, 1040), false);
+            var metrics6x6Big = CardMetrics.Calculate(6, 6, new System.Windows.Rect(0, 0, 1920, 1040), false);
+            Check("v10 3×3 圆角等于标准常量",
+                Math.Abs(metrics3.CornerRadius - CardMetrics.StandardCornerRadius) < 0.01,
+                $"3×3={metrics3.CornerRadius:0.00}");
+            // 圆角是全局常量，不受行列影响；唯一的例外是“短边太小的卡片”，
+            // 会被钳到短边的 45% 以避免两头半圆的退化形状（1×2 就是这种情况）。
+            Check("v10 所有行列组合圆角一致",
+                Math.Abs(metrics2x2.CornerRadius - metrics3.CornerRadius) < 0.01 &&
+                Math.Abs(metrics6.CornerRadius - metrics3.CornerRadius) < 0.01 &&
+                Math.Abs(metrics6x6Big.CornerRadius - metrics3.CornerRadius) < 0.01,
+                $"2×2={metrics2x2.CornerRadius:0.00}, 6×6={metrics6x6Big.CornerRadius:0.00}");
+            Check("v10 圆角不超过短边一半（不退化）",
+                metrics1x2.CornerRadius <= Math.Min(metrics1x2.CardWidth, metrics1x2.CardHeight) / 2 + 0.01,
+                $"1×2={metrics1x2.CornerRadius:0.00}");
+
+            // ---- v13：网格对齐（边距 = 半间距；卡片宽高正好容纳网格，描边不吃布局）----
+            bool gridFits = true;
+            string gridDetail = string.Empty;
+            foreach (int rows in new[] { 1, 2, 3, 4, 6 })
+            {
+                foreach (int cols in new[] { 1, 2, 3, 4, 6 })
+                {
+                    if (rows * cols < 2) continue;
+                    var m = CardMetrics.Calculate(rows, cols, new System.Windows.Rect(0, 0, 1920, 1040), false);
+                    double expectWidth = cols * m.CellSize + 2 * m.Padding;
+                    double expectHeight = rows * m.CellSize + 2 * m.Padding;
+                    if (Math.Abs(m.CardWidth - expectWidth) > 0.01 || Math.Abs(m.CardHeight - expectHeight) > 0.01)
+                    {
+                        gridFits = false;
+                        gridDetail = $"{rows}×{cols}: {m.CardWidth:0.#}/{expectWidth:0.#} × {m.CardHeight:0.#}/{expectHeight:0.#}";
+                        break;
+                    }
+                }
+                if (!gridFits) break;
+            }
+            Check("v13 卡片宽高正好容纳网格（1px 描边不占布局）", gridFits, gridDetail);
+            Check("v13 边距 = 行距/列距的一半（统一 12 DIP 节奏）",
+                Math.Abs(metrics3.Padding - metrics3.Gap / 2) < 0.01,
+                $"padding={metrics3.Padding:0.#}, gap={metrics3.Gap:0.#}");
+            // v1.13.2：缩略区不再有外框与内衬，2×2 小图标 + 缝隙正好铺满一个图标脚位。
+            Check("v13.2 缩略区 2×2 铺满图标脚位",
+                Math.Abs(metrics3.ThumbnailSize * 2 + CardMetrics.ThumbnailGap - metrics3.IconSize) < 0.01,
+                $"2×{metrics3.ThumbnailSize:0.#}+{CardMetrics.ThumbnailGap} vs {metrics3.IconSize:0.#}");
+
+            // ---- v13：缩略区形状按实际条数（不足容量不再画空框）----
+            // v1.13.5：确认保持 4 个上限（1×1 / 1×2 / 2×2），不向 3×3 扩。
+            Check("v13 缩略区形状 1/2/3/4 条",
+                GridLayoutCalculator.ThumbnailGridShape(1) == (1, 1) &&
+                GridLayoutCalculator.ThumbnailGridShape(2) == (1, 2) &&
+                GridLayoutCalculator.ThumbnailGridShape(3) == (2, 2) &&
+                GridLayoutCalculator.ThumbnailGridShape(4) == (2, 2),
+                $"{GridLayoutCalculator.ThumbnailGridShape(1)}, {GridLayoutCalculator.ThumbnailGridShape(2)}, " +
+                $"{GridLayoutCalculator.ThumbnailGridShape(3)}");
+            Check("v13 没有缩略条目时返回 0 行（不画任何格子）",
+                GridLayoutCalculator.ThumbnailGridShape(0) == (0, 0));
+            Check("v13.5 缩略容量仍为 4", GridLayoutCalculator.ThumbnailCapacity == 4);
+            // v1.13.5：小图标按行列数均分脚位——2×2 仍是 26.5，单条目走 0.62 放大。
+            double t22 = GridLayoutCalculator.ThumbnailIconSize(metrics3.IconSize, 2, 2, CardMetrics.ThumbnailGap, 4);
+            Check("v13.5 缩略 2×2 尺寸不变（26.5）",
+                Math.Abs(t22 - metrics3.ThumbnailSize) < 0.01, $"{t22:0.##}");
+            Check("v13.5 单条目缩略 0.62 格",
+                Math.Abs(GridLayoutCalculator.ThumbnailIconSize(metrics3.IconSize, 1, 1, CardMetrics.ThumbnailGap, 1)
+                         - metrics3.IconSize * 0.62) < 0.01);
+
+            // ---- F2：30pt 上限、两处菜单共用选项、pt→DIP 换算 ----
+            Check("F2 字号上限为30pt", Math.Abs(NameStyle.MaxFontSize - 30) < 0.01);
+            Check("F2 字号选项包含30pt", NameStyle.FontSizeChoices.Contains(30));
+            Check("F2 31pt 被钳制到30pt", Math.Abs(NameStyle.Clamp(31) - 30) < 0.01);
+            Check("F2 8pt 被钳制到9pt", Math.Abs(NameStyle.Clamp(8) - 9) < 0.01);
+            Check("F2 30pt→40DIP", Math.Abs(NameStyle.ToDips(30) - 40) < 0.01);
+            var metrics30 = CardMetrics.Calculate(3, 3, new System.Windows.Rect(0, 0, 1920, 1040), true, 30);
+            var metrics13 = CardMetrics.Calculate(3, 3, new System.Windows.Rect(0, 0, 1920, 1040), true, 13);
+            Check("F2 30pt 名字行同步增高", metrics30.WindowHeight > metrics13.WindowHeight + 10);
+
+            // ---- N1：吸附、阈值、Alt 关闭、工作区钳制 ----
+            var area = new System.Windows.Rect(0, 0, 1000, 800);
+            var moving = new System.Windows.Rect(300, 300, 200, 200);
+            var other = new System.Windows.Rect(502, 100, 200, 200);
+            var snapped = SnapCalculator.Snap(moving, new[] { other }, area, false);
+            Check("N1 右边缘吸附到其他卡片左边", Math.Abs(snapped.X - 302) < 0.01 && snapped.VerticalGuide is not null);
+            var noSnap = SnapCalculator.Snap(moving, new[] { other }, area, true);
+            Check("N1 Alt 临时关闭吸附", Math.Abs(noSnap.X - 300) < 0.01);
+            var outside = SnapCalculator.Snap(new System.Windows.Rect(-50, 900, 200, 200), Array.Empty<System.Windows.Rect>(), area, false);
+            Check("N1 拖出工作区被钳制", outside.X >= 16 && outside.Y <= 800 - 200 - 16 + 0.01);
+
+            // ---- N2/N3：新增配置默认值与枚举 ----
+            var themeConfig = new AppConfig();
+            Check("N2 默认浅色主题", themeConfig.CardTheme == CardTheme.Light);
+            Check("N3 默认开启阴影", themeConfig.ShowShadow);
+            themeConfig.NameFontSize = 31;
+            ConfigService.Normalize(themeConfig);
+            Check("F2 配置加载钳制31pt", Math.Abs(themeConfig.NameFontSize - 30) < 0.01);
+
+            // ---- v11：全屏展开网格布局（参考视频的“散开到宽松网格 + 页码点”）----
+            // 宽屏：列数封顶 6，单元宽度受 MaxCellWidth 约束，避免图标之间散得太开。
+            var wide = ExpandedLayoutCalculator.Calculate(new System.Windows.Size(1728, 814), 12);
+            Check("v11 1920 屏取 6 列", wide.Columns == 6, $"columns={wide.Columns}");
+            // 超宽屏（3440）不能还挤在 6 列里，否则图标相对屏幕过小。
+            var ultra = ExpandedLayoutCalculator.Calculate(new System.Windows.Size(3248, 1166), 12);
+            Check("v11 超宽屏取 8 列且不超上限",
+                ultra.Columns == ExpandedLayoutCalculator.MaxColumns, $"columns={ultra.Columns}");
+            Check("v11 网格宽度约占内容区的 60%–75%",
+                wide.GridWidth / 1728 is > 0.55 and < 0.80,
+                $"{wide.GridWidth / 1728:P0}");
+            Check("v11 单元宽度不超过上限",
+                wide.CellWidth <= ExpandedLayoutCalculator.MaxCellWidth + 0.01, $"cell={wide.CellWidth:0.0}");
+            Check("v11 12 个条目只占 2 行（不撑满空行）", wide.Rows == 2, $"rows={wide.Rows}");
+            Check("v11 12 个条目一页放得下", wide.PageCount == 1 && wide.PerPage == 12);
+
+            // 窄屏：退化为手机式的 3 列。
+            var narrow = ExpandedLayoutCalculator.Calculate(new System.Windows.Size(480, 720), 12);
+            Check("v11 窄屏退化为 3 列", narrow.Columns == 3, $"columns={narrow.Columns}");
+
+            // 条目多于一页：页数 = ceil(总数 / 每页)，且每页数量与声明一致。
+            var many = ExpandedLayoutCalculator.Calculate(new System.Windows.Size(1728, 814), 40);
+            Check("v11 多条目自动分页",
+                many.PageCount == (int)Math.Ceiling(40.0 / many.PerPage) && many.PageCount > 1,
+                $"perPage={many.PerPage}, pages={many.PageCount}");
+
+            // 空目录：仍然返回 1 页，避免除零与空白页。
+            var empty = ExpandedLayoutCalculator.Calculate(new System.Windows.Size(1728, 814), 0);
+            Check("v11 空目录只有 1 页", empty.PageCount == 1 && empty.PerPage >= 1);
+
+            // 槽位坐标：第一格在左上、最后一格在右下，且整体不越出内容区。
+            var firstSlot = ExpandedLayoutCalculator.SlotCenter(wide, 0);
+            var lastSlot = ExpandedLayoutCalculator.SlotCenter(wide, wide.PerPage - 1);
+            Check("v11 首格在左上",
+                firstSlot.X > wide.OriginX && firstSlot.Y > wide.OriginY &&
+                firstSlot.X < wide.OriginX + wide.CellWidth, firstSlot.ToString());
+            Check("v11 末格在右下",
+                lastSlot.X > wide.OriginX + wide.GridWidth - wide.CellWidth &&
+                lastSlot.Y > wide.OriginY + wide.GridHeight - wide.CellHeight, lastSlot.ToString());
+            Check("v11 网格不越出内容区",
+                wide.OriginX >= -0.01 && wide.OriginY >= -0.01 &&
+                wide.OriginX + wide.GridWidth <= 1728.01 &&
+                wide.OriginY + wide.GridHeight <= 814.01);
+
+            // 落点 → 槽位：格子中心必须能反解回同一个槽位序号。
+            bool roundtrip = true;
+            for (int slot = 0; slot < Math.Min(wide.PerPage, 12); slot++)
+            {
+                if (ExpandedLayoutCalculator.SlotFromPoint(wide, ExpandedLayoutCalculator.SlotCenter(wide, slot)) != slot)
+                {
+                    roundtrip = false;
+                    break;
+                }
+            }
+            Check("v11 落点反解与槽位一致", roundtrip);
+            Check("v11 网格外的落点返回 -1",
+                ExpandedLayoutCalculator.SlotFromPoint(wide, new System.Windows.Point(-40, -40)) == -1 &&
+                ExpandedLayoutCalculator.SlotFromPoint(wide, new System.Windows.Point(5000, 5000)) == -1);
+
+            // 翻页后的目标索引必须带上页首偏移，否则第 2 页的拖动会排到第 1 页去。
+            var paged = ExpandedLayoutCalculator.Calculate(new System.Windows.Size(1728, 814), 40);
+            int secondPageSlot0 = ExpandedLayoutCalculator.DropTargetIndex(paged, 1, 0, 40);
+            Check("v11 第二页落点带页首偏移",
+                secondPageSlot0 == Math.Min(39, paged.PerPage), $"target={secondPageSlot0}");
+            Check("v11 越界条目数返回 -1",
+                ExpandedLayoutCalculator.DropTargetIndex(paged, 0, 0, 0) == -1);
+
+            // ---- v13：跨页拖动（网格左右两侧的“翻页带”）----
+            const double band = 56;
+            double gridRight = paged.OriginX + paged.GridWidth;
+            Check("v13 网格左侧带 = 上一页",
+                ExpandedLayoutCalculator.PageFlipDirection(paged, paged.OriginX - band - 10, band) == -1,
+                $"{paged.OriginX:0.#}");
+            Check("v13 网格右侧带 = 下一页",
+                ExpandedLayoutCalculator.PageFlipDirection(paged, gridRight + band + 10, band) == 1,
+                $"{gridRight:0.#}");
+            Check("v13 网格内不翻页",
+                ExpandedLayoutCalculator.PageFlipDirection(paged, paged.OriginX + paged.GridWidth / 2, band) == 0);
+            Check("v13 网格边缘外一点（未进翻页带）不翻页",
+                ExpandedLayoutCalculator.PageFlipDirection(paged, paged.OriginX - 8, band) == 0);
+            Check("v13 非法坐标不翻页",
+                ExpandedLayoutCalculator.PageFlipDirection(paged, double.NaN, band) == 0);
+
+            // 飞入起点：缩放不超过 100%（不出现“先放大再回缩”），且不会缩到看不见。
+            Check("v11 飞入起点缩放不超过 1",
+                ExpandedLayoutCalculator.StartScale(120, 120) <= 1.0 + 1e-9);
+            Check("v11 极小卡片飞入缩放有下限",
+                ExpandedLayoutCalculator.StartScale(1, 200) >= 0.07);
+            // 起点平移让“瓦片中心 = 卡片里那一格的中心”。
+            var flight = ExpandedLayoutCalculator.StartOffset(new System.Windows.Point(100, 200),
+                new System.Windows.Point(700, 400));
+            Check("v11 飞入起点等于卡片格中心",
+                Math.Abs(700 + flight.X - 100) < 0.01 && Math.Abs(400 + flight.Y - 200) < 0.01);
+            // 卡片格中心换算：第一格在卡片左上角内边距中心。
+            // v13：卡片尺寸不再写死 316，改为按 CardMetrics 推导——内边距/格间距调整后这条断言依然成立。
+            var cardMetrics = CardMetrics.Calculate(3, 3, new System.Windows.Rect(0, 0, 1920, 1040), false);
+            var cardRect = new System.Windows.Rect(100, 100, cardMetrics.CardWidth, cardMetrics.CardHeight);
+            var cellCenter = ExpandedLayoutCalculator.CardSlotCenter(cardRect, 3, 0, 9);
+            double expectFirstCell = 100 + CardMetrics.PaddingSize + cardMetrics.CellSize / 2;
+            Check("v11 卡片首格中心在左上内侧",
+                Math.Abs(cellCenter.X - expectFirstCell) < 0.01 &&
+                Math.Abs(cellCenter.Y - expectFirstCell) < 0.01,
+                $"{cellCenter} vs {expectFirstCell:0.##}");
+            var overflowCenter = ExpandedLayoutCalculator.CardSlotCenter(cardRect, 3, 20, 9);
+            double expectCenter = 100 + cardMetrics.CardWidth / 2;
+            Check("v11 溢出条目从卡片中心出发",
+                Math.Abs(overflowCenter.X - expectCenter) < 0.01 &&
+                Math.Abs(overflowCenter.Y - expectCenter) < 0.01,
+                $"{overflowCenter} vs {expectCenter:0.##}");
+
+            // ---- v12.2：皮肤已移除，只剩一套“大文件夹”标准圆角 ----
+            var std3 = CardMetrics.Calculate(3, 3, new System.Windows.Rect(0, 0, 1920, 1040), false);
+            var std2 = CardMetrics.Calculate(2, 2, new System.Windows.Rect(0, 0, 1920, 1040), false);
+            var stdHalf = CardMetrics.Calculate(3, 3, new System.Windows.Rect(0, 0, 1920, 1040), false, 13, 0.5);
+            var stdZero = CardMetrics.Calculate(3, 3, new System.Windows.Rect(0, 0, 1920, 1040), false, 13, 0);
+            Check("v12.2 标准圆角为 60 DIP",
+                Math.Abs(std3.CornerRadius - 60) < 0.01, $"{std3.CornerRadius:0.00}");
+            Check("v12.2 圆角与行列无关（2×2 与 3×3 相同）",
+                Math.Abs(std3.CornerRadius - std2.CornerRadius) < 0.01,
+                $"{std3.CornerRadius:0.00} vs {std2.CornerRadius:0.00}");
+            Check("v12.2 圆角滑块 0.5 → 30 DIP",
+                Math.Abs(stdHalf.CornerRadius - 30) < 0.01, $"{stdHalf.CornerRadius:0.00}");
+            Check("v12.2 圆角滑块 0 → 直角", Math.Abs(stdZero.CornerRadius) < 0.01);
+
+            // ---- v10：卡片互斥（不允许重叠）----
+            var placeBounds = new System.Windows.Rect(16, 16, 968, 768);
+            var seat = new System.Windows.Rect(100, 100, 300, 200);
+            // 仅边贴边不算重叠：两张卡片可以整齐排成一行。
+            Check("互斥 相邻不重叠",
+                !CardOverlapResolver.Overlaps(new System.Windows.Rect(0, 0, 100, 100),
+                    new System.Windows.Rect(100, 0, 100, 100)));
+            Check("互斥 相交即重叠",
+                CardOverlapResolver.Overlaps(new System.Windows.Rect(0, 0, 100, 100),
+                    new System.Windows.Rect(99, 0, 100, 100)));
+            // 压到邻居 → 沿最小位移方向推开（这里向下推 180 最小）。
+            var nudged = CardOverlapResolver.Resolve(
+                new System.Windows.Rect(150, 120, 300, 200), new[] { seat }, placeBounds);
+            Check("互斥 重叠时被推开且不重叠",
+                !CardOverlapResolver.Overlaps(nudged, seat), nudged.ToString());
+            Check("互斥 位移取最小方向",
+                Math.Abs(nudged.X - 150) < 0.01 && Math.Abs(nudged.Y - 300) < 0.01, nudged.ToString());
+            // 本来不重叠 → 位置完全不变（不得无故挪动用户摆好的卡片）。
+            var untouched = CardOverlapResolver.Resolve(
+                new System.Windows.Rect(600, 500, 300, 200), new[] { seat }, placeBounds);
+            Check("互斥 不重叠时保持原位",
+                Math.Abs(untouched.X - 600) < 0.01 && Math.Abs(untouched.Y - 500) < 0.01);
+            // 越界必须钳制回工作区。
+            var outsideRect = CardOverlapResolver.Resolve(
+                new System.Windows.Rect(-200, 2000, 300, 200), Array.Empty<System.Windows.Rect>(), placeBounds);
+            Check("互斥 越界被钳制回工作区",
+                outsideRect.Left >= placeBounds.Left && outsideRect.Top >= placeBounds.Top &&
+                outsideRect.Right <= placeBounds.Right + 0.01 &&
+                outsideRect.Bottom <= placeBounds.Bottom + 0.01, outsideRect.ToString());
+            // 被多张卡片围住时不得死循环，也必须返回结果。
+            var surround = new[]
+            {
+                new System.Windows.Rect(0, 0, 400, 300),
+                new System.Windows.Rect(0, 300, 400, 300),
+                new System.Windows.Rect(400, 0, 400, 300)
+            };
+            var crowded = CardOverlapResolver.Resolve(
+                new System.Windows.Rect(50, 50, 200, 150), surround, placeBounds);
+            Check("互斥 多卡片围困也能返回结果", crowded.Width > 0 && double.IsFinite(crowded.X));
+
+            // ---- v10：拖动排序的落点换算（与大图标编号同源）----
+            var orderLayout = GridLayoutCalculator.Calculate(3, 3, 12);
+            Check("排序 落在大图标格取该格编号",
+                GridLayoutCalculator.DropTargetIndex(orderLayout, 4) == 4);
+            Check("排序 落在缩略区排到大图标区末尾",
+                GridLayoutCalculator.DropTargetIndex(orderLayout, 8) == orderLayout.VisibleLargeCount);
+            Check("排序 越界格返回 -1",
+                GridLayoutCalculator.DropTargetIndex(orderLayout, 9) == -1);
+            var sparseLayout = GridLayoutCalculator.Calculate(2, 2, 2);
+            Check("排序 落在空格子按格号插入",
+                GridLayoutCalculator.DropTargetIndex(sparseLayout, 3) == 3);
+
+            // ---- v9：重定向启动票券（修复“装完勾选启动却弹出文档文件夹”）----
+            // 背景：原实现把 --relaunched-standard 传给 explorer.exe，explorer 解析失败后
+            // 退回打开“文档”。现在改为 explorer 只收 exe 路径，标记走一次性票券文件。
+            var ticketDir = Path.Combine(Path.GetTempPath(), "dbf-ticket-" + Guid.NewGuid().ToString("N"));
+            var ticketFile = RelaunchTicket.PathFor(ticketDir);
+            try
+            {
+                Check("重定向票券 不存在的票券返回 false",
+                    !RelaunchTicket.Consume(ticketFile, DateTime.UtcNow, out _));
+
+                Check("重定向票券 写入成功", RelaunchTicket.Issue(ticketFile, 4242));
+                Check("重定向票券 有效期内生效且带出旧进程号",
+                    RelaunchTicket.Consume(ticketFile, DateTime.UtcNow, out var ticketPid) &&
+                    ticketPid == 4242);
+                Check("重定向票券 一张票只能用一次",
+                    !RelaunchTicket.Consume(ticketFile, DateTime.UtcNow, out _));
+
+                RelaunchTicket.Issue(ticketFile, 777);
+                Check("重定向票券 超过有效期即失效",
+                    !RelaunchTicket.Consume(ticketFile, DateTime.UtcNow.AddSeconds(31), out _));
+                Check("重定向票券 失效票券已被清理", !File.Exists(ticketFile));
+
+                RelaunchTicket.Issue(ticketFile, 888);
+                RelaunchTicket.Revoke(ticketFile);
+                Check("重定向票券 撤销后不再生效",
+                    !RelaunchTicket.Consume(ticketFile, DateTime.UtcNow, out _));
+            }
+            finally
+            {
+                try { Directory.Delete(ticketDir, recursive: true); } catch { }
+            }
+
+            // ---- v8：托盘菜单不可在打开后立刻被“前台切走”误判关闭 ----
+            // 背景：WPF 弹出菜单是 WS_EX_NOACTIVATE 的，打开时前台仍是任务栏（explorer）。
+            // 1.4.0 用“前台不是本进程就关”导致菜单 120ms 内被收掉（闪一下就没）。
+            // 这里用假句柄 + 假进程号把四类情况钉住，杜绝该回归再次出现。
+            var selfPid = 100;
+            var taskbar = new IntPtr(1);   // 打开菜单时的前台（explorer/任务栏）
+            var desktop = new IntPtr(2);   // 同一进程的桌面窗口（explorer/Progman）
+            var ownMenu = new IntPtr(3);   // 本进程窗口
+            var stranger = new IntPtr(4);  // 另一个程序的窗口
+            var unknown = new IntPtr(5);   // 取不到进程信息
+            int PidOf(IntPtr h)
+            {
+                if (h == taskbar || h == desktop) return 200;   // explorer
+                if (h == ownMenu) return selfPid;
+                if (h == stranger) return 300;                  // 其它应用
+                return 0;
+            }
+            Check("托盘菜单 前台仍是打开时的任务栏不关闭",
+                !TrayForegroundPolicy.HasSwitchedAway(taskbar, taskbar, selfPid, PidOf));
+            Check("托盘菜单 任务栏切到桌面不关闭",
+                !TrayForegroundPolicy.HasSwitchedAway(desktop, taskbar, selfPid, PidOf));
+            Check("托盘菜单 前台切到本进程窗口不关闭",
+                !TrayForegroundPolicy.HasSwitchedAway(ownMenu, taskbar, selfPid, PidOf));
+            Check("托盘菜单 前台取不到进程时不关闭",
+                !TrayForegroundPolicy.HasSwitchedAway(unknown, taskbar, selfPid, PidOf));
+            Check("托盘菜单 前台为 0 时不关闭",
+                !TrayForegroundPolicy.HasSwitchedAway(IntPtr.Zero, taskbar, selfPid, PidOf));
+            Check("托盘菜单 前台切到其它程序才关闭",
+                TrayForegroundPolicy.HasSwitchedAway(stranger, taskbar, selfPid, PidOf));
+
+            // ---- 路径安全 ----
+            Check("拒绝 http URL", ShortcutResolver.CleanPath("https://example.com/a.lnk", false) is null);
+            Check("拒绝 UNC", ShortcutResolver.CleanPath(@"\\server\share\a.lnk", false) is null);
+            Check("拒绝 shell 虚拟项", ShortcutResolver.CleanPath("shell:AppsFolder", false) is null);
+
+            // ---- 功能 4：桌面判定（只比较目录字符串，不创建/修改任何桌面文件）----
+            var userDesktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            Check("功能4 桌面根目录条目被识别", DesktopIconService.IsOnDesktop(Path.Combine(userDesktop, "任意.lnk")));
+            Check("功能4 非桌面目录不被当作桌面项", !DesktopIconService.IsOnDesktop(
+                Path.Combine(AppPaths.Root, "not-on-desktop.lnk")));
+
+            // ---- 功能 4：重复项必须显式告知原因（不得静默跳过）----
+            var dupTemp = Path.Combine(AppPaths.Root, "selftest-dup-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dupTemp);
+            try
+            {
+                var dupFile = Path.Combine(dupTemp, "dup.txt");
+                File.WriteAllText(dupFile, "dup", new UTF8Encoding(false));
+                var service = new ReferenceService();
+                var dupFolder = new BigFolderModel { Name = "dup" };
+                service.AddPaths(dupFolder, new[] { dupFile });
+                var skippedReasons = new List<string>();
+                var second = service.AddPaths(dupFolder, new[] { dupFile },
+                    onSkipped: (_, reason) => skippedReasons.Add(reason));
+                Check("功能4 重复拖入被拒绝且给出原因",
+                    second == 0 && dupFolder.Items.Count == 1 && skippedReasons.Count == 1);
+            }
+            finally
+            {
+                try { Directory.Delete(dupTemp, recursive: true); } catch { }
+            }
+
+            // ---- A3：加入引用不得改变源文件哈希 ----
+            // 自测临时目录放在应用数据目录内，避免受限账户/沙箱对系统 %TEMP% 的 ACL 拒绝；
+            // 测试结束在 finally 中递归删除，不污染用户配置。
+            var temp = Path.Combine(AppPaths.Root, "selftest-temp-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(temp);
+            try
+            {
+                var file = Path.Combine(temp, "a3.txt");
+                File.WriteAllText(file, "A3 hash must not change", new UTF8Encoding(false));
+                var before = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file)));
+                var folder = new BigFolderModel { Name = "A3" };
+                var added = new ReferenceService().AddPaths(folder, new[] { file });
+                var after = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file)));
+                Check("A3 只引用不修改源文件", added == 1 && before == after && File.Exists(file));
+
+                // F3 路径管线：普通文件夹同样只登记路径，不移动/复制。
+                var folderPath = Path.Combine(temp, "folder-ref");
+                Directory.CreateDirectory(folderPath);
+                var folderModel = new BigFolderModel { Name = "F3-folder" };
+                var addedFolder = new ReferenceService().AddPaths(folderModel, new[] { folderPath });
+                Check("F3 支持拖入文件夹引用", addedFolder == 1 && Directory.Exists(folderPath) &&
+                                                  folderModel.Items[0].SourcePath == folderPath);
+            }
+            finally
+            {
+                try { Directory.Delete(temp, recursive: true); } catch { }
+            }
+
+            // ---- v4 保管库：移入 / 同名不覆盖 / 还原 / 退出后重新收纳 ----
+            // 自测不碰真实桌面：constructor 传 requireDesktop=false，在应用数据目录内验证移动流程。
+            var vaultRoot = Path.Combine(AppPaths.Root, "selftest-vault-" + Guid.NewGuid().ToString("N"));
+            var deskDir = Path.Combine(AppPaths.Root, "selftest-desk-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(deskDir);
+            try
+            {
+                var vault = new VaultService(vaultRoot, requireDesktop: false);
+                var vaultFolder = new BigFolderModel { Name = "vault" };
+
+                var fileA = Path.Combine(deskDir, "a.txt");
+                File.WriteAllText(fileA, "vault-a", new UTF8Encoding(false));
+                var itemA = new IconReference { SourcePath = fileA, DisplayName = "a.txt" };
+                vaultFolder.Items.Add(itemA);
+
+                bool storedA = vault.TryStore(vaultFolder, itemA, out var storeError);
+                Check("保管库 移入后原位置不再存在", storedA && !File.Exists(fileA), storeError);
+                Check("保管库 文件确实进入保管库", File.Exists(itemA.SourcePath) && itemA.InVault &&
+                                                      itemA.Storage == ItemStorage.Vault);
+                Check("保管库 记录原始桌面路径",
+                    string.Equals(itemA.OriginalPath, fileA, StringComparison.OrdinalIgnoreCase));
+
+                // 同名冲突：第二个同名文件必须换名存放，绝不覆盖。
+                File.WriteAllText(fileA, "vault-b", new UTF8Encoding(false));
+                var itemB = new IconReference { SourcePath = fileA, DisplayName = "a.txt" };
+                vaultFolder.Items.Add(itemB);
+                vault.TryStore(vaultFolder, itemB, out _);
+                Check("保管库 同名文件不覆盖",
+                    itemB.SourcePath != itemA.SourcePath && File.Exists(itemA.SourcePath) && File.Exists(itemB.SourcePath));
+
+                // 取出：文件回原位，条目转为纯引用。
+                Check("保管库 还原回原路径",
+                    vault.TryRestore(itemA, keepStorage: false, out var restoreError) &&
+                    File.Exists(fileA) && itemA.Storage == ItemStorage.Reference, restoreError);
+
+                // 退出：keepStorage=true 只挪文件、保留“应收纳”标记；启动核对后再收回保管库。
+                Check("保管库 退出还原保留标记",
+                    vault.TryRestore(itemB, keepStorage: true, out _) &&
+                    File.Exists(itemB.SourcePath) && itemB.Storage == ItemStorage.Vault && !itemB.InVault);
+                vault.Reconcile(new List<BigFolderModel> { vaultFolder });
+                Check("保管库 启动核对重新收纳", itemB.InVault && itemB.Storage == ItemStorage.Vault &&
+                                                   File.Exists(itemB.SourcePath));
+                Check("保管库 同卷判定正确", VaultService.IsSameVolume(deskDir, vaultRoot));
+            }
+            finally
+            {
+                try { Directory.Delete(deskDir, recursive: true); } catch { }
+                try { Directory.Delete(vaultRoot, recursive: true); } catch { }
+            }
+
+            // ---- 全部 R×C 组合抽样：覆盖 1×2..6×6，M=N−1、N、N+1、N+3、N+4 ----
+            bool allCombinations = true;
+            for (int r = 1; r <= 6; r++)
+            {
+                for (int c = 1; c <= 6; c++)
+                {
+                    int n = r * c;
+                    if (n < 2) continue;
+                    foreach (int m in new[] { Math.Max(0, n - 1), n, n + 1, n + 3, n + 5 })
+                    {
+                        var layout = GridLayoutCalculator.Calculate(r, c, m);
+                        int expectedLarge = m <= n ? m : n - 1;
+                        int expectedThumb = m > n ? Math.Min(GridLayoutCalculator.ThumbnailCapacity, m - (n - 1)) : 0;
+                        if (layout.TotalCells != n || layout.VisibleLargeCount != expectedLarge ||
+                            layout.ThumbnailItemCount != expectedThumb || layout.Cells.Count != n)
+                        {
+                            allCombinations = false;
+                            break;
+                        }
+                        if (m > n)
+                        {
+                            var last = layout.Cells[n - 1];
+                            if (last.Kind != GridCellKind.ThumbnailGroup ||
+                                !last.ThumbnailIndices.SequenceEqual(
+                                    Enumerable.Range(n - 1, expectedThumb)))
+                            {
+                                allCombinations = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Check("全部 R×C 组合与 M 边界抽样", allCombinations);
+
+            var config = new AppConfig();
+            config.Folders.Add(new BigFolderModel { Rows = 1, Columns = 1 });
+            ConfigService.Normalize(config);
+            Check("配置 1x1 自动修正", config.Folders[0].Rows * config.Folders[0].Columns >= 2);
+
+            // ---- v12.2：四种主题（浅色 / 深色 / 跟随系统 / 自动壁纸取色）----
+            var themeValues = (CardTheme[])Enum.GetValues(typeof(CardTheme));
+            Check("v12.2 主题共四种", themeValues.Length == 4, string.Join(",", themeValues));
+            Check("v12.2 旧值 0/1 仍对应浅色/深色",
+                (int)CardTheme.Light == 0 && (int)CardTheme.Dark == 1);
+            Check("v12.2 主题枚举无皮肤残留",
+                !Enum.GetNames(typeof(CardTheme)).Any(n => n is "White" or "Black"));
+            Check("v12.2 亮度：纯白=1 / 纯黑=0",
+                Math.Abs(ThemeService.Luminance(System.Windows.Media.Colors.White) - 1) < 0.001 &&
+                Math.Abs(ThemeService.Luminance(System.Windows.Media.Colors.Black)) < 0.001);
+            var mixHalf = ThemeService.Blend(
+                System.Windows.Media.Colors.Black, System.Windows.Media.Colors.White, 0.5);
+            Check("v12.2 混色 50% 黑白 ≈ 中灰", Math.Abs(mixHalf.R - 128) <= 1, $"{mixHalf.R}");
+            Check("v12.2 混色比例被钳制（2.0 等价 1.0）",
+                ThemeService.Blend(System.Windows.Media.Colors.Black, System.Windows.Media.Colors.White, 2.0)
+                    == System.Windows.Media.Colors.White);
+
+            // 主题越界值回落到浅色；四种取值全部通过校验。
+            // 旧配置文件里主题是 "White"/"Black"：必须读成浅/深，不能整份配置作废。
+            const string legacyThemeJson = """
+                { "SchemaVersion": 6, "CardTheme": "Black", "Skin": "Immersive",
+                  "Folders": [ { "Name": "旧文件夹", "Rows": 3, "Columns": 3 } ] }
+                """;
+            var legacyTheme = JsonSerializer.Deserialize<AppConfig>(legacyThemeJson, ConfigService.TestOptions)!;
+            ConfigService.Normalize(legacyTheme);
+            Check("v12.2 旧配置 \"Black\" 读成深色", legacyTheme.CardTheme == CardTheme.Dark,
+                legacyTheme.CardTheme.ToString());
+            Check("v12.2 旧配置的条目没有丢", legacyTheme.Folders.Count == 1 &&
+                legacyTheme.Folders[0].Name == "旧文件夹");
+            var whiteTheme = JsonSerializer.Deserialize<AppConfig>(
+                """{ "SchemaVersion": 6, "CardTheme": "White" }""", ConfigService.TestOptions)!;
+            Check("v12.2 旧配置 \"White\" 读成浅色", whiteTheme.CardTheme == CardTheme.Light);
+            var serialized = JsonSerializer.Serialize(new AppConfig { CardTheme = CardTheme.Dark },
+                ConfigService.TestOptions);
+            Check("v12.2 新配置写的是 Dark", serialized.Contains("\"Dark\"") && !serialized.Contains("\"Black\""));
+
+            var themeOutOfRange = new AppConfig { SchemaVersion = 7, CardTheme = (CardTheme)99 };
+            ConfigService.Normalize(themeOutOfRange);
+            Check("v12.2 主题越界回落浅色", themeOutOfRange.CardTheme == CardTheme.Light);
+            var themeKept = new AppConfig { SchemaVersion = 7, CardTheme = CardTheme.Wallpaper };
+            ConfigService.Normalize(themeKept);
+            Check("v12.2 自动壁纸取色不被迁移篡改", themeKept.CardTheme == CardTheme.Wallpaper);
+
+
+            // ---- v12.2：遮罩形状画到 Path 上真的能出像素（菜单里的 5 个预览就靠它）----
+            try
+            {
+                foreach (var shape in IconMaskGeometry.Shapes)
+                {
+                    var preview = new System.Windows.Shapes.Path
+                    {
+                        Data = IconMaskGeometry.Build(shape, 24),
+                        Width = 24,
+                        Height = 24,
+                        Stretch = System.Windows.Media.Stretch.Fill,
+                        Fill = System.Windows.Media.Brushes.Red
+                    };
+                    preview.Measure(new System.Windows.Size(24, 24));
+                    preview.Arrange(new System.Windows.Rect(0, 0, 24, 24));
+                    var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(
+                        24, 24, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+                    rtb.Render(preview);
+                    var buffer = new byte[24 * 24 * 4];
+                    rtb.CopyPixels(buffer, 24 * 4, 0);
+                    int midIndex = (12 * 24 + 12) * 4;
+                    bool centerFilled = buffer[midIndex + 2] > 150;   // R 通道
+                    // 取真正的角点 (0,0)：所有形状（含圆角方形）在这一点上都在形状之外。
+                    int cornerIndex = (0 * 24 + 0) * 4;
+                    bool cornerEmpty = buffer[cornerIndex + 3] < 40;  // A 通道
+                    Check($"v12.2 {IconMaskGeometry.DisplayName(shape)} 预览可渲染",
+                        centerFilled && cornerEmpty,
+                        $"center={buffer[midIndex + 2]} cornerA={buffer[cornerIndex + 3]}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Check("v12.2 遮罩预览渲染自测可运行", false, ex.GetType().Name);
+            }
+
+            // ---- v12.2：自绘滑块（参考图样式）真的画出了“已选段” ----
+            // 这条断言直接渲染控件再数像素：只看代码容易漏掉“模板/资源在弹出层里失效”的问题。
+            try
+            {
+                var probeSlider = new DesktopBigFolder.Controls.MiniSlider(0, 60, 25.2)
+                {
+                    Width = 220,
+                    FillBrush = System.Windows.Media.Brushes.Red,
+                    TrackBrush = System.Windows.Media.Brushes.LightGray
+                };
+                probeSlider.Measure(new System.Windows.Size(220, 28));
+                probeSlider.Arrange(new System.Windows.Rect(0, 0, 220, 28));
+                probeSlider.UpdateLayout();
+
+                var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(
+                    220, 28, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+                rtb.Render(probeSlider);
+                int stride = 220 * 4;
+                var pixels = new byte[stride * 28];
+                rtb.CopyPixels(pixels, stride, 0);
+
+                byte[] RowColor(int row, int column)
+                {
+                    int index = row * stride + column * 4;
+                    return new[] { pixels[index + 2], pixels[index + 1], pixels[index] }; // BGR → RGB
+                }
+
+                var left = RowColor(14, 30);    // 已选段内部
+                var right = RowColor(14, 200);  // 未选段（时间轴右侧）
+                Check("v12.2 滑块已选段为填充色（红）",
+                    left[0] > 180 && left[1] < 90 && left[2] < 90,
+                    $"rgb=({left[0]},{left[1]},{left[2]})");
+                Check("v12.2 滑块未选段保持灰色轨道",
+                    Math.Abs(right[0] - right[1]) < 12 && Math.Abs(right[1] - right[2]) < 12,
+                    $"rgb=({right[0]},{right[1]},{right[2]})");
+                int distance = Math.Abs(left[0] - right[0]) + Math.Abs(left[1] - right[1]) +
+                               Math.Abs(left[2] - right[2]);
+                Check("v12.2 滑块两侧颜色确实不同（说明填充有宽度）", distance > 120, $"distance={distance}");
+            }
+            catch (Exception ex)
+            {
+                Check("v12.2 滑块渲染自测可运行", false, ex.GetType().Name);
+            }
+
+            // ---- v12.2：图标遮罩（5 种形状 + 无）----
+            Check("v12.2 遮罩形状共 5 种", IconMaskGeometry.Shapes.Length == 5);
+            Check("v12.2 形状顺序与参考图一致",
+                IconMaskGeometry.Shapes.SequenceEqual(new[]
+                {
+                    IconMask.Rounded, IconMask.Square, IconMask.Leaf, IconMask.Squircle, IconMask.Circle
+                }));
+            Check("v12.2 “无”不产生几何", IconMaskGeometry.Build(IconMask.None, 48) is null);
+            foreach (var shape in IconMaskGeometry.Shapes)
+            {
+                var geometry = IconMaskGeometry.Build(shape, 48);
+                Check($"v12.2 {IconMaskGeometry.DisplayName(shape)} 几何铺满 48×48",
+                    geometry is not null &&
+                    Math.Abs(geometry.Bounds.Width - 48) < 0.6 &&
+                    Math.Abs(geometry.Bounds.Height - 48) < 0.6,
+                    geometry?.Bounds.ToString() ?? "null");
+                Check($"v12.2 {IconMaskGeometry.DisplayName(shape)} 几何已冻结（可跨窗口复用）",
+                    geometry?.IsFrozen == true);
+            }
+            // 圆形的四角必须留空（真实裁剪），圆角方形的四角必须被填满。
+            var circle = IconMaskGeometry.Build(IconMask.Circle, 48)!;
+            var rounded = IconMaskGeometry.Build(IconMask.Rounded, 48)!;
+            Check("v12.2 圆形四角为空", !circle.FillContains(new System.Windows.Point(1, 1)));
+            Check("v12.2 圆角方形四角附近被填满", rounded.FillContains(new System.Windows.Point(4, 4)));
+            Check("v12.2 叶形右下角接近直角",
+                IconMaskGeometry.Build(IconMask.Leaf, 48)!.FillContains(new System.Windows.Point(46.5, 46.5)));
+            Check("v12.2 遮罩几何按尺寸缓存（同实例）",
+                ReferenceEquals(IconMaskGeometry.Build(IconMask.Rounded, 48),
+                    IconMaskGeometry.Build(IconMask.Rounded, 48.1)));
+            Check("v12.2 遮罩名称都有中文说明",
+                IconMaskGeometry.Shapes.All(x => !string.IsNullOrWhiteSpace(IconMaskGeometry.DisplayName(x))));
+
+            var maskConfig = new AppConfig { SchemaVersion = 7, IconMask = (IconMask)42 };
+            ConfigService.Normalize(maskConfig);
+            Check("v12.2 遮罩越界回落“无”", maskConfig.IconMask == IconMask.None);
+            Check("v12.3 配置结构版本为 9", new AppConfig().SchemaVersion == 9);
+
+            // ---- v12.3：界面用语统一（只叫“大文件夹”）----
+            var uiTexts = new[]
+            {
+                UiText.Product, UiText.NewFolder, UiText.ShowFolderName, UiText.ShowItemNames,
+                UiText.LockAll, UiText.FolderShadow, UiText.HideAll,
+                UiText.CornerRadius, UiText.PanelBlurRadius, UiText.BlurTaskbar,
+                UiText.BackdropMenu, UiText.ThemeMenu, UiText.IconMaskMenu, UiText.NameSizeMenu,
+                UiText.NameFontMenu, UiText.NameBackgroundOpacity, UiText.DeleteTitle,
+                UiText.RemoveItem, UiText.DeleteConfirm("演示")
+            };
+            Check("v12.3 界面用语全部通过统一检查",
+                uiTexts.All(UiText.IsUnifiedWording),
+                string.Join(" | ", uiTexts.Where(t => !UiText.IsUnifiedWording(t))));
+            Check("v12.3 用语检查能识别“卡片”", !UiText.IsUnifiedWording("卡片背景"));
+            Check("v12.3 用语检查能识别裸“文件夹”", !UiText.IsUnifiedWording("显示文件夹名字"));
+            Check("v12.3 “大文件夹”是合法写法", UiText.IsUnifiedWording("显示大文件夹名字"));
+            Check("v12.3 删除确认不再出现“收纳视图”", !UiText.DeleteConfirm("X").Contains("收纳视图"));
+
+            // ---- v12.3：遮罩填充率与“主色补底”判定 ----
+            Check("v12.3 圆形填充率 ≈ π/4",
+                Math.Abs(IconMaskGeometry.FillRatio(IconMask.Circle) - Math.PI / 4) < 0.01,
+                $"{IconMaskGeometry.FillRatio(IconMask.Circle):0.000}");
+            Check("v12.3 无遮罩填充率 = 1",
+                Math.Abs(IconMaskGeometry.FillRatio(IconMask.None) - 1) < 1e-6);
+            Check("v12.3 圆角方形填充率 > 0.93", IconMaskGeometry.FillRatio(IconMask.Rounded) > 0.93);
+            // v13.3：判定改成“遮罩内部还剩多少透明”，半透明的方块依然要补底。
+            var translucentSquare = CreateTestIcon(32, (_, _) =>
+                System.Windows.Media.Color.FromArgb(40, 200, 60, 60));
+            Check("v13.3 半透明图标判为需要补底",
+                IconToneService.Analyze(translucentSquare, IconMask.Rounded).NeedsBackdrop,
+                $"holes={1 - IconToneService.Analyze(translucentSquare, IconMask.Rounded).Coverage:0.000}");
+
+            // 满幅红色方块：铺满遮罩，不该补底，主色必须是红。
+            var fullSquare = CreateTestIcon(32, (_, _) =>
+                System.Windows.Media.Color.FromArgb(255, 220, 40, 40));
+            var toneFull = IconToneService.Analyze(fullSquare, IconMask.Rounded);
+            Check("v12.3 铺满的图标不补主色底",
+                !toneFull.NeedsBackdrop && toneFull.Coverage > 0.9, $"coverage={toneFull.Coverage:0.00}");
+            Check("v12.3 主色取自图标本身（红）",
+                toneFull.Dominant.R > toneFull.Dominant.G + 40,
+                $"#{toneFull.Dominant.R:X2}{toneFull.Dominant.G:X2}{toneFull.Dominant.B:X2}");
+
+            // 圆形蓝色图标放在方形遮罩里：中间留白 → 必须补底，而且主色仍是蓝。
+            var circleBlue = CreateTestIcon(32, (x, y) =>
+            {
+                // 半径 15.5：几乎顶到 32px 方框的边缘，用来区分“真的铺满”与“差一点”。
+                double dx = x - 15.5, dy = y - 15.5;
+                return dx * dx + dy * dy <= 15.5 * 15.5
+                    ? System.Windows.Media.Color.FromArgb(255, 30, 90, 220)
+                    : System.Windows.Media.Colors.Transparent;
+            });
+            var toneCircle = IconToneService.Analyze(circleBlue, IconMask.Rounded);
+            Check("v12.3 圆形图标在方形遮罩里需要补底", toneCircle.NeedsBackdrop,
+                $"coverage={toneCircle.Coverage:0.00}");
+            Check("v12.3 圆形图标主色仍是蓝", toneCircle.Dominant.B > toneCircle.Dominant.R + 40);
+            var toneCircleMask = IconToneService.Analyze(circleBlue, IconMask.Circle);
+            Check("v12.3 同一图标换成圆形遮罩后不再补底",
+                !toneCircleMask.NeedsBackdrop,
+                $"holes={(1 - toneCircleMask.Coverage):0.000}, 阈值={IconToneService.BackdropThreshold}");
+
+            // v1.13.3：顶到画布边缘的圆形（半径 = 半边长）在超椭圆遮罩下也必须补底，
+            // 否则“启用了超椭圆却还是圆形图标”。抗锯齿边缘不能再被算成实心。
+            var circleTouching = CreateTestIcon(32, (x, y) =>
+            {
+                double dx = x - 15.5, dy = y - 15.5;
+                return dx * dx + dy * dy <= 16 * 16
+                    ? System.Windows.Media.Color.FromArgb(255, 30, 90, 220)
+                    : System.Windows.Media.Colors.Transparent;
+            });
+            var toneTouching = IconToneService.Analyze(circleTouching, IconMask.Squircle);
+            Check("v13.3 顶边圆形在超椭圆遮罩下要补底", toneTouching.NeedsBackdrop,
+                $"coverage={toneTouching.Coverage:0.000}, 阈值={IconToneService.BackdropThreshold}");
+            // 反过来：真正铺满超椭圆的图标不能被误判成需要补底。
+            var squircleFull = CreateTestIcon(32, (x, y) =>
+            {
+                double nx = Math.Abs((x - 15.5) / 16.0), ny = Math.Abs((y - 15.5) / 16.0);
+                return Math.Pow(nx, 4) + Math.Pow(ny, 4) <= 1
+                    ? System.Windows.Media.Color.FromArgb(255, 60, 160, 90)
+                    : System.Windows.Media.Colors.Transparent;
+            });
+            Check("v13.3 铺满超椭圆的图标不补底",
+                !IconToneService.Analyze(squircleFull, IconMask.Squircle).NeedsBackdrop,
+                $"coverage={IconToneService.Analyze(squircleFull, IconMask.Squircle).Coverage:0.000}");
+
+            var transparentIcon = CreateTestIcon(8, (_, _) => System.Windows.Media.Colors.Transparent);
+            Check("v12.3 全透明图标退回兜底色",
+                IconToneService.Analyze(transparentIcon, IconMask.Rounded).Dominant == IconToneService.FallbackColor);
+            var normalizedWhite = IconToneService.Normalize(System.Windows.Media.Colors.White);
+            IconToneService.RgbToHsv(normalizedWhite, out _, out _, out double normalizedValue);
+            Check("v12.3 过亮主色被压到亮度上限 0.72",
+                Math.Abs(normalizedValue - 0.72) < 0.02, $"{normalizedValue:0.000}");
+
+            // ---- v12：高斯模糊（半径可调，0 = 恒等）----
+            // 均匀色块：模糊后每个像素都必须还是同一个值（边界钳制不能引入暗边）。
+            var flat = new byte[16 * 16 * 4];
+            for (int i = 0; i < flat.Length; i += 4)
+            {
+                flat[i] = 40; flat[i + 1] = 120; flat[i + 2] = 200; flat[i + 3] = 255;
+            }
+            GaussianBlur.Apply(flat, 16, 16, 12);
+            bool flatKept = true;
+            for (int i = 0; i < flat.Length; i += 4)
+                if (flat[i] != 40 || flat[i + 1] != 120 || flat[i + 2] != 200 || flat[i + 3] != 255) flatKept = false;
+            Check("v12 均匀色块模糊后仍均匀（无边缘暗边）", flatKept);
+
+            // 半径 0：必须完全不动（滑块拖到 0 时用户要的是清晰壁纸）。
+            var identity = new byte[] { 10, 20, 30, 255, 200, 100, 50, 255 };
+            var identityCopy = (byte[])identity.Clone();
+            GaussianBlur.Apply(identity, 2, 1, 0);
+            Check("v12 半径 0 不改变任何像素", identity.SequenceEqual(identityCopy));
+
+            // 单点脉冲：模糊后中心变暗、邻点变亮，且总量基本守恒（不是“变黑”）。
+            var dot = new byte[9 * 9 * 4];
+            for (int i = 0; i < dot.Length; i += 4) dot[i + 3] = 255;
+            int center = (4 * 9 + 4) * 4;
+            dot[center] = 255; dot[center + 1] = 255; dot[center + 2] = 255;
+            GaussianBlur.Apply(dot, 9, 9, 4);
+            int centerValue = dot[center];
+            int neighbor = dot[(4 * 9 + 5) * 4];
+            int total = 0;
+            for (int i = 0; i < dot.Length; i += 4) total += dot[i];
+            Check("v12 单点模糊后中心变暗、邻点被点亮",
+                centerValue < 200 && centerValue > 0 && neighbor > 0,
+                $"center={centerValue} neighbor={neighbor}");
+            Check("v12 单点模糊后总亮度守恒（±15%）",
+                Math.Abs(total - 255) <= 255 * 0.15, $"total={total}");
+
+            // 盒式窗口必须单调：模糊半径越大，窗口越大。
+            var small = GaussianBlur.BoxSizes(GaussianBlur.SigmaFor(4), 3);
+            var large = GaussianBlur.BoxSizes(GaussianBlur.SigmaFor(24), 3);
+            Check("v12 模糊半径越大窗口越大",
+                large.Sum() > small.Sum(), $"{small.Sum()} → {large.Sum()}");
+
+            // ---- v12：全局圆角缩放（0 = 直角，1 = 皮肤标准圆角）----
+            var area3 = new System.Windows.Rect(0, 0, 1920, 1040);
+            var fullRadius = CardMetrics.Calculate(3, 3, area3, false, NameStyle.DefaultFontSize,
+                1);
+            var halfRadius = CardMetrics.Calculate(3, 3, area3, false, NameStyle.DefaultFontSize,
+                0.5);
+            var zeroRadius = CardMetrics.Calculate(3, 3, area3, false, NameStyle.DefaultFontSize,
+                0);
+            Check("v12 圆角缩放 0 = 直角", Math.Abs(zeroRadius.CornerRadius) < 0.01,
+                $"{zeroRadius.CornerRadius:0.00}");
+            Check("v12 圆角缩放 0.5 = 标准圆角的一半",
+                Math.Abs(halfRadius.CornerRadius - fullRadius.CornerRadius / 2) < 0.01,
+                $"{halfRadius.CornerRadius:0.00} vs {fullRadius.CornerRadius:0.00}");
+            Check("v12 圆角缩放不影响卡片尺寸",
+                Math.Abs(zeroRadius.CardWidth - fullRadius.CardWidth) < 0.01 &&
+                Math.Abs(zeroRadius.CardHeight - fullRadius.CardHeight) < 0.01);
+            var clampedScale = CardMetrics.Calculate(3, 3, area3, false, NameStyle.DefaultFontSize,
+                double.NaN);
+            Check("v12 非法圆角缩放退回标准圆角",
+                Math.Abs(clampedScale.CornerRadius - fullRadius.CornerRadius) < 0.01);
+            // ---- v12.1：背景“整屏一张图、一次模糊”（桌面与任务栏不再分别模糊）----
+            // 合成分辨率：按整屏物理宽的一半取，并夹在 480–1280 之间。
+            var work1080 = BackdropService.WorkSize(new System.Windows.Rect(0, 0, 1920, 1080), 1.0);
+            var work4k = BackdropService.WorkSize(new System.Windows.Rect(0, 0, 2560, 1440), 1.5); // 3840×2160@150%
+            var workSmall = BackdropService.WorkSize(new System.Windows.Rect(0, 0, 800, 600), 1.0);
+            Check("v12.1 合成分辨率 = 物理宽一半（1920@100% → 960×540）",
+                work1080.Width == 960 && work1080.Height == 540, $"{work1080.Width}×{work1080.Height}");
+            Check("v12.1 合成分辨率上限 1280（4K@150%）", work4k.Width == 1280,
+                $"{work4k.Width}×{work4k.Height}");
+            Check("v12.1 合成分辨率下限 480（小屏不糊成色块）", workSmall.Width == 480,
+                $"{workSmall.Width}×{workSmall.Height}");
+            Check("v12.1 合成画面与屏幕同比例",
+                Math.Abs((double)work1080.Width / work1080.Height - 1920.0 / 1080) < 0.01);
+
+            // ---- v13：模糊 0 = 关闭模糊，背景按物理分辨率合成（否则“没模糊却发虚”）----
+            Check("v13 半径 0/0.2 视为关闭模糊",
+                !BackdropService.NeedsBlur(0) && !BackdropService.NeedsBlur(0.2) && BackdropService.NeedsBlur(0.3));
+            Check("v13 半径 16 仍走模糊路径", BackdropService.NeedsBlur(16));
+            var workSharp = BackdropService.WorkSize(new System.Windows.Rect(0, 0, 1920, 1080), 1.5, sharp: true);
+            Check("v13 关闭模糊时按物理分辨率合成", workSharp.Width == 2880, $"{workSharp.Width}×{workSharp.Height}");
+            var workSharp4k = BackdropService.WorkSize(new System.Windows.Rect(0, 0, 2560, 1440), 2.0, sharp: true);
+            Check("v13 清晰合成的分辨率上限 4096", workSharp4k.Width == 4096, $"{workSharp4k.Width}");
+            Check("v13 模糊路径仍是半分辨率（省内存）",
+                BackdropService.WorkSize(new System.Windows.Rect(0, 0, 1920, 1080), 1.5).Width == 1280);
+
+            // 任务栏物理矩形 → 相对整屏的 DIP，并校验它确实停靠在屏幕边上。
+            var fullScreen = new System.Windows.Rect(0, 0, 1920, 1080);
+            var bottomBar = BackdropService.TaskbarRectDip(
+                new Native.NativeMethods.RECT { Left = 0, Top = 1032, Right = 1920, Bottom = 1080 }, fullScreen, 1.0);
+            Check("v12.1 底部任务栏映射为 48 DIP 高",
+                Math.Abs(bottomBar.Top - 1032) < 0.01 && Math.Abs(bottomBar.Height - 48) < 0.01 &&
+                Math.Abs(bottomBar.Width - 1920) < 0.01,
+                $"{bottomBar}");
+            var bottomBar150 = BackdropService.TaskbarRectDip(
+                new Native.NativeMethods.RECT { Left = 0, Top = 1548, Right = 2880, Bottom = 1620 }, fullScreen, 1.5);
+            Check("v12.1 150% 缩放下任务栏位置/高度一致",
+                Math.Abs(bottomBar150.Top - 1032) < 0.01 && Math.Abs(bottomBar150.Height - 48) < 0.01,
+                $"{bottomBar150}");
+            var stray = BackdropService.TaskbarRectDip(
+                new Native.NativeMethods.RECT { Left = 100, Top = 400, Right = 1820, Bottom = 448 }, fullScreen, 1.0);
+            Check("v12.1 不贴边的矩形不当作任务栏", stray.IsEmpty, $"{stray}");
+            var otherScreen = BackdropService.TaskbarRectDip(
+                new Native.NativeMethods.RECT { Left = 1920, Top = 1032, Right = 3840, Bottom = 1080 }, fullScreen, 1.0);
+            Check("v12.1 另一块屏的任务栏被排除（不错位）", otherScreen.IsEmpty, $"{otherScreen}");
+
+            // 配置迁移：v5 → v6 一次性把“模糊任务栏”改回清晰（旧值是 v1.8.0 的默认值，不是用户选择）。
+            var legacy = new AppConfig { SchemaVersion = 5, BlurTaskbar = true };
+            ConfigService.Normalize(legacy);
+            Check("v12.1 旧配置升级后任务栏回到“保持清晰”",
+                legacy.SchemaVersion >= 6 && !legacy.BlurTaskbar,
+                $"schema={legacy.SchemaVersion}");
+            var kept = new AppConfig { SchemaVersion = 6, BlurTaskbar = true };
+            ConfigService.Normalize(kept);
+            Check("v12.1 新配置不覆盖用户的选择", kept.BlurTaskbar);
+
+            Check("v12 模糊半径钳制在 0–30",
+                Math.Abs(AppearanceLimits.ClampBlurRadius(-5)) < 0.001 &&
+                Math.Abs(AppearanceLimits.ClampBlurRadius(99) - AppearanceLimits.MaxPanelBlurRadius) < 0.001 &&
+                Math.Abs(AppearanceLimits.ClampBlurRadius(double.NaN) - AppearanceLimits.DefaultPanelBlurRadius) < 0.001);
+
+            // ---- v12：分辨率 / 缩放一致性（DIP 布局在所有屏幕上都不越界）----
+            // 每组是“该屏幕在 96 DPI 下的工作区 DIP”，等价于同一物理屏在 100%/125%/150%/200% 下的逻辑尺寸。
+            var screens = new (string Name, double Width, double Height)[]
+            {
+                ("1366×768@100%", 1366, 728),
+                ("1920×1080@100%", 1920, 1040),
+                ("1920×1080@125%", 1536, 832),
+                ("1920×1080@150%", 1280, 693),
+                ("2560×1440@150%", 1707, 920),
+                ("3440×1440@100%", 3440, 1392),
+                ("3840×2160@200%", 1920, 1040),
+            };
+            bool allInside = true, allCellOk = true, allIconOk = true, allPageOk = true;
+            var detail = new StringBuilder();
+            foreach (var screen in screens)
+            {
+                // 展开视图内容区 = 工作区去掉标题行与页码行，再左右各留 96。
+                double titleRow = Math.Clamp(screen.Height * 0.13, 110, 220);
+                double footerRow = Math.Clamp(screen.Height * 0.08, 70, 120);
+                double canvasWidth = Math.Max(240, screen.Width - 96 * 2);
+                double canvasHeight = Math.Max(160, screen.Height - titleRow - footerRow);
+                var layout = ExpandedLayoutCalculator.Calculate(
+                    new System.Windows.Size(canvasWidth, canvasHeight), 12);
+
+                if (layout.OriginX < -0.01 || layout.OriginY < -0.01 ||
+                    layout.OriginX + layout.GridWidth > canvasWidth + 0.01 ||
+                    layout.OriginY + layout.GridHeight > canvasHeight + 0.01)
+                {
+                    allInside = false;
+                    detail.Append($"{screen.Name}:越界 ");
+                }
+                if (layout.CellWidth < ExpandedLayoutCalculator.MinCellWidth - 0.01 ||
+                    layout.CellWidth > ExpandedLayoutCalculator.MaxCellWidth + 0.01)
+                {
+                    allCellOk = false;
+                    detail.Append($"{screen.Name}:单元={layout.CellWidth:0} ");
+                }
+                if (layout.IconSize < ExpandedLayoutCalculator.MinIconSize - 0.01 ||
+                    layout.IconSize > ExpandedLayoutCalculator.MaxIconSize + 0.01)
+                {
+                    allIconOk = false;
+                    detail.Append($"{screen.Name}:图标={layout.IconSize:0} ");
+                }
+                if (layout.PageCount < 1 || layout.PerPage < 1 || layout.Rows < 1 || layout.Columns < 3)
+                {
+                    allPageOk = false;
+                    detail.Append($"{screen.Name}:页/行列异常 ");
+                }
+            }
+            Check("v12 所有分辨率与缩放比例下网格都不越界", allInside, detail.ToString());
+            Check("v12 所有分辨率与缩放比例下单元宽度都在 180–300",
+                allCellOk, detail.ToString());
+            Check("v12 所有分辨率与缩放比例下图标都在 104–190",
+                allIconOk, detail.ToString());
+            Check("v12 所有分辨率与缩放比例下至少一页且列数 ≥3",
+                allPageOk, detail.ToString());
+
+            // 同一物理屏换缩放比例：1080p 在 100%/125%/150% 下逻辑尺寸等比缩小，
+            // 列数只能变少不能变多（否则高缩放下图标会挤成一堆）。
+            var at100 = ExpandedLayoutCalculator.Calculate(new System.Windows.Size(1728, 814), 12);
+            var at125 = ExpandedLayoutCalculator.Calculate(new System.Windows.Size(1344, 738), 12);
+            var at150 = ExpandedLayoutCalculator.Calculate(new System.Windows.Size(1088, 603), 12);
+            Check("v12 缩放越大列数越少（视觉密度一致）",
+                at100.Columns >= at125.Columns && at125.Columns >= at150.Columns,
+                $"{at100.Columns}/{at125.Columns}/{at150.Columns}");
+            Check("v12 缩放后图标物理尺寸不缩小（DIP 一致）",
+                at150.IconSize >= ExpandedLayoutCalculator.MinIconSize - 0.01,
+                $"{at150.IconSize:0}");
+            // ---- v12.4：壁纸放置校准（分块配准）----
+            {
+                const int pw = 320, ph = 180;
+                var pred = new byte[pw * ph * 4];
+                for (int y = 0; y < ph; y++)
+                {
+                    for (int x = 0; x < pw; x++)
+                    {
+                        int i = (y * pw + x) * 4;
+                        pred[i] = (byte)(x * 255 / pw);
+                        pred[i + 1] = (byte)(y * 255 / ph);
+                        pred[i + 2] = (byte)((x * 2 + y) % 96 + 40);
+                        pred[i + 3] = 255;
+                    }
+                }
+
+                // 高对比方块：给配准提供“唯一位置”的特征，避免纯渐变自相似。
+                void FillBlock(byte[] buf, int w, int x0, int y0, int bw, int bh, byte b, byte g, byte r)
+                {
+                    for (int y = y0; y < y0 + bh && y < ph; y++)
+                        for (int x = x0; x < x0 + bw && x < w; x++)
+                        {
+                            int i = (y * w + x) * 4;
+                            buf[i] = b; buf[i + 1] = g; buf[i + 2] = r;
+                        }
+                }
+                FillBlock(pred, pw, 40, 20, 30, 24, 240, 30, 30);
+                FillBlock(pred, pw, 200, 90, 40, 30, 30, 240, 60);
+                FillBlock(pred, pw, 120, 140, 36, 22, 250, 250, 40);
+
+                // 造一张“放大 2 倍并平移 (6,14)”的“实际桌面”。
+                int aw = 640, ah = 360;
+                const double sc = 2.0;
+                const int shiftX = 6, shiftY = 14;
+                var act = new byte[aw * ah * 4];
+                for (int y = 0; y < ah; y++)
+                {
+                    for (int x = 0; x < aw; x++)
+                    {
+                        int sx = (int)(x / sc) - shiftX;
+                        int sy = (int)(y / sc) - shiftY;
+                        int i = (y * aw + x) * 4;
+                        if (sx >= 0 && sy >= 0 && sx < pw && sy < ph)
+                        {
+                            int j = (sy * pw + sx) * 4;
+                            act[i] = pred[j]; act[i + 1] = pred[j + 1];
+                            act[i + 2] = pred[j + 2]; act[i + 3] = 255;
+                        }
+                        else
+                        {
+                            act[i] = 0; act[i + 1] = 0; act[i + 2] = 0; act[i + 3] = 255;
+                        }
+                    }
+                }
+
+                var (dx, dy) = WallpaperAlignment.Estimate(pred, pw, ph, act, aw, ah, 24, 24);
+                Check("v12.4 校准备能估出已知平移",
+                    Math.Abs(dx - shiftX) <= 2 && Math.Abs(dy - shiftY) <= 2,
+                    $"({dx},{dy}) 期望 ({shiftX},{shiftY})");
+
+                var (zx, zy) = WallpaperAlignment.Estimate(pred, pw, ph, pred, pw, ph, 24, 24);
+                Check("v12.4 已经对齐时不产生额外偏移", zx == 0 && zy == 0, $"({zx},{zy})");
+
+                var exclude = new List<System.Windows.Rect> { new(0, 0, 80, 60) };
+                var (ex, ey) = WallpaperAlignment.Estimate(pred, pw, ph, act, aw, ah, 24, 24, exclude);
+                Check("v12.4 排除卡片区域后配准仍正确",
+                    Math.Abs(ex - shiftX) <= 2 && Math.Abs(ey - shiftY) <= 2, $"({ex},{ey})");
+
+                // 坐标换算：work 像素 → DIP 必须按显示器尺寸等比放大。
+                var dip = WallpaperAlignment.ToDip(31, 0, new System.Windows.Rect(0, 0, 3440, 1440), 1280, 536);
+                Check("v12.4 偏移换算到 DIP 正确", Math.Abs(dip.Y - 0) < 0.01 && Math.Abs(dip.X - 83.3) < 2,
+                    $"({dip.X:0.#},{dip.Y:0.#})");
+            }
+
+            // ---- v12.4：双击桌面隐藏图标已彻底移除 ----
+            Check("v12.4 交互监听不再暴露双击事件",
+                typeof(DesktopInteractionWatcher).GetEvent("DesktopDoubleClicked") is null);
+            Check("v12.4 桌面图标服务不再提供系统图标开关",
+                typeof(DesktopIconService).GetMethod("TryHideSystemIcons") is null
+                && typeof(DesktopIconService).GetMethod("RestoreSystemIcons") is null);
+            // ---- v12.5：“大文件夹背景”高斯模糊已彻底移除 ----
+            Check("v12.5 配置不再有卡片模糊字段",
+                typeof(AppConfig).GetProperty("CardBlurEnabled") is null
+                && typeof(AppConfig).GetProperty("CardBlurRadius") is null
+                && typeof(AppConfig).GetProperty("LiveWallpaper") is null);
+            Check("v12.5 外观常量不再保留卡片模糊半径",
+                typeof(AppearanceLimits).GetProperty("MaxCardBlurRadius") is null
+                && typeof(AppearanceLimits).GetMethod("ClampCardBlurRadius") is null);
+            Check("v12.5 卡片不再提供磨砂表面接口",
+                typeof(DesktopBigFolder.Views.BigFolderCard).GetMethod("SetCardBlur") is null
+                && typeof(DesktopBigFolder.Views.BigFolderCard).GetMethod("RefreshSurfaceNow") is null);
+            Check("v12.5 背景服务不再生成卡片模糊画刷",
+                typeof(BackdropService).GetMethod("CreateCardBrush") is null
+                && typeof(BackdropService).GetMethod("CreateLiveCardBrush") is null);
+            Check("v12.5 实时取帧服务已移除",
+                typeof(SelfTestRunner).Assembly.GetType("DesktopBigFolder.Services.LiveWallpaperService") is null);
+
+            // ---- v12.5：菜单文案与开关语义 ----
+            Check("v12.5 隐藏开关文案固定", UiText.HideAll == "隐藏所有大文件夹", UiText.HideAll);
+            Check("v12.5 名称大小文案", UiText.NameSizeMenu == "大文件夹名称大小", UiText.NameSizeMenu);
+            Check("v12.5 名称字体文案", UiText.NameFontMenu == "大文件夹名称字体", UiText.NameFontMenu);
+            Check("v12.5 展开背景文案", UiText.BackdropMenu == "大文件夹展开背景", UiText.BackdropMenu);
+            Check("v12.5 壁纸校准可由宿主注入卡片矩形",
+                typeof(DesktopBigFolder.Services.BackdropService).GetProperty("CardsProvider") is not null);
+
+            // ---- v12.6：内存整理与展开面板回收 ----
+            try
+            {
+                // 只交还工作集（不压堆），验证 P/Invoke 与调用路径可用。
+                MemoryService.Trim(collect: false);
+                Check("v12.6 内存整理可执行", true);
+            }
+            catch (Exception ex)
+            {
+                Check("v12.6 内存整理可执行", false, ex.GetType().Name);
+            }
+            Check("v12.6 App 提供空闲整理与面板回收",
+                typeof(SelfTestRunner).Assembly.GetType("DesktopBigFolder.App")?
+                    .GetMethod("ScheduleMemoryTrim", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic) is not null
+                && typeof(SelfTestRunner).Assembly.GetType("DesktopBigFolder.App")?
+                    .GetMethod("RecyclePanel", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic) is not null);
+        }
+        catch (Exception ex)
+        {
+            lines.Add("FAIL  自测异常：" + ex);
+            failures++;
+        }
+
+        lines.Add(failures == 0 ? "SELFTEST_RESULT=PASS" : $"SELFTEST_RESULT=FAIL({failures})");
+        var text = string.Join(Environment.NewLine, lines) + Environment.NewLine;
+        var utf8Bom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true);
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(logPath)!);
+            File.WriteAllText(logPath, text, utf8Bom);
+        }
+        catch { }
+
+        // CI/受限环境兜底：同时尝试写当前工作目录，便于构建脚本读取；失败不影响退出码。
+        try
+        {
+            File.WriteAllText(Path.Combine(Directory.GetCurrentDirectory(), "selftest.log"), text, utf8Bom);
+        }
+        catch { }
+
+        return failures == 0 ? 0 : 1;
+    }
+
+    /// <summary>
+    /// 造一张测试图标（BGRA32，可指定每个像素的颜色/透明度）。
+    /// 用于验证“主色提取”和“填充度”这类纯计算，不依赖真实文件。
+    /// </summary>
+    private static System.Windows.Media.Imaging.BitmapSource CreateTestIcon(
+        int size, Func<int, int, System.Windows.Media.Color> colorAt)
+    {
+        int stride = size * 4;
+        var pixels = new byte[stride * size];
+        for (int y = 0; y < size; y++)
+        {
+            for (int x = 0; x < size; x++)
+            {
+                var color = colorAt(x, y);
+                int index = y * stride + x * 4;
+                pixels[index] = color.B;      // BGRA
+                pixels[index + 1] = color.G;
+                pixels[index + 2] = color.R;
+                pixels[index + 3] = color.A;
+            }
+        }
+        var bitmap = System.Windows.Media.Imaging.BitmapSource.Create(
+            size, size, 96, 96, System.Windows.Media.PixelFormats.Bgra32, null, pixels, stride);
+        bitmap.Freeze();
+        return bitmap;
+    }
+}

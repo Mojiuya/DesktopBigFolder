@@ -1,0 +1,22 @@
+# 构建工具与产物
+tools/
+src/**/bin/
+src/**/obj/
+build/
+testdata/
+selftestdata/
+selftest.log
+build.log
+publish.log
+dist/publish/
+dist/*.sha256
+
+# 临时文件
+*.user
+*.suo
+.vs/
+
+# 快照/打包产物（体积大，不入库；回退用 git 或 snapshots/*.zip）
+dist/*.exe
+dist/*.zip
+snapshots/

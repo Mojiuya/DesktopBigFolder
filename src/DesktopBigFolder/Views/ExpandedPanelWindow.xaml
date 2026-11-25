@@ -1,0 +1,96 @@
+<Window x:Class="DesktopBigFolder.Views.ExpandedPanelWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="大文件夹"
+        Width="1280"
+        Height="800"
+        WindowStyle="None"
+        AllowsTransparency="True"
+        Background="Transparent"
+        ShowInTaskbar="False"
+        ResizeMode="NoResize"
+        Topmost="True"
+        WindowStartupLocation="Manual"
+        PreviewKeyDown="OnPreviewKeyDown"
+        MouseWheel="OnMouseWheel">
+    <!-- 全屏沉浸展开：整屏被“模糊壁纸 + 暗色蒙版”覆盖，桌面图标与卡片全部隐去，
+         只剩居中的大标题、图标网格与底部页码点（对齐参考视频的展开形态）。
+         整层只做淡入淡出；图标自身的“从卡片原位飞入”由代码逐块驱动。 -->
+    <Grid x:Name="RootLayer"
+          Background="Transparent"
+          ClipToBounds="True"
+          MouseLeftButtonDown="OnBackdropClick">
+
+        <!-- 背景：整屏**一张**模糊位图（壁纸与任务栏在同一次模糊里），取不到时退回强调色渐变。
+             v1.8.1：不再把任务栏单独模糊成一条贴回来——那样两段图像来源不同，接缝处必然有分界线。
+             v1.9.0：下面再垫一层“同一帧的清晰图”。展开首帧先铺清晰的，模糊层在它上面淡入，
+             屏幕上就不会出现“真实桌面闪一下”的空档（见 BackdropSharp 的注释）。 -->
+        <Rectangle x:Name="BackdropFill" />
+        <Image x:Name="BackdropSharp"
+               Stretch="Fill"
+               Visibility="Collapsed"
+               RenderOptions.BitmapScalingMode="HighQuality" />
+        <Image x:Name="BackdropImage"
+               Stretch="Fill"
+               Visibility="Collapsed"
+               RenderOptions.BitmapScalingMode="HighQuality" />
+
+        <!-- 任务栏需要保持清晰时，把展开前的任务栏截图以 1:1 物理像素叠回原位；
+             它盖在模糊背景之上、暗色蒙版之下，观感与展开前一致。 -->
+        <Canvas x:Name="TaskbarLayer" IsHitTestVisible="False">
+            <Image x:Name="TaskbarImage"
+                   Stretch="Fill"
+                   Visibility="Collapsed"
+                   RenderOptions.BitmapScalingMode="HighQuality" />
+        </Canvas>
+
+        <Rectangle x:Name="Scrim" Fill="#3A000000" />
+
+        <Grid x:Name="ContentLayer">
+            <!-- 标题行与页码行的高度按屏幕高度在代码里按比例设置：
+                 手机竖屏与 3440 超宽屏对“标题占多高”的观感要求并不一样。 -->
+            <Grid.RowDefinitions>
+                <RowDefinition x:Name="TitleRow" Height="140" />
+                <RowDefinition Height="*" />
+                <RowDefinition x:Name="FooterRow" Height="86" />
+            </Grid.RowDefinitions>
+
+            <!-- 文件夹名 = 展开后的标题（参考视频里居中、大号、白色）。 -->
+            <TextBlock x:Name="TitleText"
+                       Grid.Row="0"
+                       FontSize="34"
+                       FontWeight="SemiBold"
+                       Foreground="White"
+                       HorizontalAlignment="Center"
+                       VerticalAlignment="Center"
+                       TextAlignment="Center"
+                       TextTrimming="CharacterEllipsis"
+                       MaxWidth="1200">
+                <TextBlock.RenderTransform>
+                    <TranslateTransform X="0" Y="0" />
+                </TextBlock.RenderTransform>
+                <TextBlock.Effect>
+                    <DropShadowEffect Color="Black" BlurRadius="18" ShadowDepth="3" Opacity="0.45" />
+                </TextBlock.Effect>
+            </TextBlock>
+
+            <!-- 图标画布：左右各留 96 DIP；槽位坐标由 ExpandedLayoutCalculator 计算。 -->
+            <Canvas x:Name="SlotCanvas"
+                    Grid.Row="1"
+                    Margin="96,0"
+                    Background="Transparent"
+                    ClipToBounds="False" />
+
+            <!-- v1.13.1：跨页拖动的“翻页预告”箭头。只在拖动中、指针进入左右翻页带时淡入，
+                 平时完全透明；不参与命中测试，不会抢走拖动的鼠标捕获。 -->
+            <Canvas x:Name="FlipHints" Grid.Row="1" IsHitTestVisible="False" />
+
+            <!-- 页码点：多于一页时显示，单击可直接跳页。 -->
+            <StackPanel x:Name="PageDots"
+                        Grid.Row="2"
+                        Orientation="Horizontal"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center" />
+        </Grid>
+    </Grid>
+</Window>

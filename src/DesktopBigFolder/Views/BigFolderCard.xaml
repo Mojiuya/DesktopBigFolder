@@ -1,0 +1,151 @@
+<UserControl x:Class="DesktopBigFolder.Views.BigFolderCard"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Name="Root"
+             Background="Transparent"
+             AllowDrop="False"
+             Focusable="True"
+             IsTabStop="False"
+             SnapsToDevicePixels="True"
+             UseLayoutRounding="True"
+             ContextMenuOpening="OnCardContextMenuOpening"
+             PreviewKeyDown="OnCardPreviewKeyDown"
+             DragOver="OnCardDragOver"
+             DragLeave="OnCardDragLeave"
+             Drop="OnCardDrop">
+    <Grid x:Name="RootGrid" Background="Transparent">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- C4①：圆角半透明卡片；无重边框，至多一圈极细亮边。
+             v1.13.0：BorderThickness 必须为 0。WPF 的 Border 会先扣掉边框再给孩子布局，
+             于是“列宽 × 列数 + 两倍内边距”永远比卡片宽 2px，最后一列被挤掉 2px——
+             这正是右侧/底部留白比左侧/顶部少一截、不同行列组合下看起来不齐的根因。
+             描边改由下面的 CardStroke 叠加绘制，不参与布局。 -->
+        <Border x:Name="CardBorder"
+                Grid.Row="0"
+                Margin="6,6,6,0"
+                HorizontalAlignment="Left"
+                VerticalAlignment="Top"
+                BorderThickness="0"
+                Background="{DynamicResource CardBackgroundBrush}"
+                ClipToBounds="True"
+                Cursor="SizeAll"
+                SnapsToDevicePixels="True">
+            <Grid>
+                <!-- 网格由代码按 B1 顺序生成；名字不占网格空间。 -->
+                <Grid x:Name="CellGrid" />
+
+                <!-- 调整行列时的轻量提示；不改变网格内容直到松手。 -->
+                <Border x:Name="ResizeHint"
+                        HorizontalAlignment="Center"
+                        VerticalAlignment="Center"
+                        Background="{DynamicResource ResizeHintBackgroundBrush}"
+                        BorderBrush="{DynamicResource AccentBrush}"
+                        BorderThickness="1"
+                        CornerRadius="8"
+                        Padding="12,5"
+                        Visibility="Collapsed"
+                        IsHitTestVisible="False">
+                    <TextBlock x:Name="ResizeHintText"
+                               Foreground="White"
+                               FontSize="13"
+                               FontWeight="SemiBold" />
+                </Border>
+
+                <!-- C1/N1：边缘 <=8px 为尺寸拉伸热区；其余卡片内部为移动热区。
+                     热区覆盖在图标上方，但只占边缘 8px，不挡图标主体。 -->
+                <Grid x:Name="ResizeGrips">
+                    <Border Tag="Top" Height="8" VerticalAlignment="Top" Background="Transparent" Cursor="SizeNS" />
+                    <Border Tag="Bottom" Height="8" VerticalAlignment="Bottom" Background="Transparent" Cursor="SizeNS" />
+                    <Border Tag="Left" Width="8" HorizontalAlignment="Left" Background="Transparent" Cursor="SizeWE" />
+                    <Border Tag="Right" Width="8" HorizontalAlignment="Right" Background="Transparent" Cursor="SizeWE" />
+                    <Border Tag="TopLeft" Width="16" Height="16" HorizontalAlignment="Left" VerticalAlignment="Top" Background="Transparent" Cursor="SizeNWSE" />
+                    <Border Tag="TopRight" Width="16" Height="16" HorizontalAlignment="Right" VerticalAlignment="Top" Background="Transparent" Cursor="SizeNESW" />
+                    <Border Tag="BottomLeft" Width="16" Height="16" HorizontalAlignment="Left" VerticalAlignment="Bottom" Background="Transparent" Cursor="SizeNESW" />
+                    <Border Tag="BottomRight" Width="16" Height="16" HorizontalAlignment="Right" VerticalAlignment="Bottom" Background="Transparent" Cursor="SizeNWSE" />
+                </Grid>
+            </Grid>
+        </Border>
+
+        <!-- v1.13.0：描边层。与 CardBorder 同位置、同圆角，只画 1px 边；
+             它自己的 BorderThickness 不影响 CardBorder 的孩子，所以网格可以用满整张卡片。
+             IsHitTestVisible=False 保证不抢拖动/双击。 -->
+        <Border x:Name="CardStroke"
+                Grid.Row="0"
+                Margin="6,6,6,0"
+                HorizontalAlignment="Left"
+                VerticalAlignment="Top"
+                BorderThickness="1"
+                BorderBrush="{DynamicResource CardBorderBrush}"
+                Background="Transparent"
+                IsHitTestVisible="False"
+                SnapsToDevicePixels="True" />
+
+        <!-- C4⑤：名字位于卡片下方外部、水平居中，可显示/隐藏、可重命名。 -->
+        <Grid x:Name="NameRow" Grid.Row="1" Margin="6,7,6,0">
+            <Border x:Name="NamePill"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Center"
+                    CornerRadius="6"
+                    Padding="7,1"
+                    Background="Transparent">
+                <!-- N4：白字 + 黑色阴影；白底主题下再叠加 1px 深色描边保证可读性。
+                     四个方向的黑色文字只做视觉描边，不参与鼠标命中。 -->
+                <Grid x:Name="NameVisual" HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <TextBlock x:Name="NameOutlineLeft" Text="{Binding Name}"
+                               TextTrimming="CharacterEllipsis" TextAlignment="Center"
+                               FontWeight="SemiBold" FontSize="13"
+                               Foreground="{DynamicResource NameOutlineBrush}" Opacity="0.92"
+                               Margin="-1,0,0,0" IsHitTestVisible="False" />
+                    <TextBlock x:Name="NameOutlineRight" Text="{Binding Name}"
+                               TextTrimming="CharacterEllipsis" TextAlignment="Center"
+                               FontWeight="SemiBold" FontSize="13"
+                               Foreground="{DynamicResource NameOutlineBrush}" Opacity="0.92"
+                               Margin="1,0,0,0" IsHitTestVisible="False" />
+                    <TextBlock x:Name="NameOutlineTop" Text="{Binding Name}"
+                               TextTrimming="CharacterEllipsis" TextAlignment="Center"
+                               FontWeight="SemiBold" FontSize="13"
+                               Foreground="{DynamicResource NameOutlineBrush}" Opacity="0.92"
+                               Margin="0,-1,0,0" IsHitTestVisible="False" />
+                    <TextBlock x:Name="NameOutlineBottom" Text="{Binding Name}"
+                               TextTrimming="CharacterEllipsis" TextAlignment="Center"
+                               FontWeight="SemiBold" FontSize="13"
+                               Foreground="{DynamicResource NameOutlineBrush}" Opacity="0.92"
+                               Margin="0,1,0,0" IsHitTestVisible="False" />
+                    <TextBlock x:Name="NameText"
+                               Text="{Binding Name}"
+                               TextTrimming="CharacterEllipsis"
+                               TextAlignment="Center"
+                               FontWeight="SemiBold"
+                               FontSize="13"
+                               Foreground="{DynamicResource NameForegroundBrush}"
+                               Cursor="Hand"
+                               MouseLeftButtonDown="OnNameMouseDown">
+                        <TextBlock.Effect>
+                            <DropShadowEffect Color="#E6000000"
+                                              BlurRadius="3"
+                                              ShadowDepth="1"
+                                              Opacity="0.9" />
+                        </TextBlock.Effect>
+                    </TextBlock>
+                </Grid>
+            </Border>
+            <TextBox x:Name="NameEditor"
+                     HorizontalAlignment="Center"
+                     VerticalAlignment="Center"
+                     MinWidth="80"
+                     Padding="5,1"
+                     FontSize="{Binding NameFontSize}"
+                     Foreground="{DynamicResource TextPrimaryBrush}"
+                     Background="{DynamicResource MenuBackgroundBrush}"
+                     BorderBrush="{DynamicResource AccentBrush}"
+                     BorderThickness="1"
+                     Visibility="Collapsed"
+                     KeyDown="OnNameEditorKeyDown"
+                     LostKeyboardFocus="OnNameEditorLostFocus" />
+        </Grid>
+    </Grid>
+</UserControl>

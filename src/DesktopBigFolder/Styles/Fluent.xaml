@@ -1,0 +1,355 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:controls="clr-namespace:DesktopBigFolder.Controls">
+
+    <!--
+      Fluent 视觉基线（v1.9.0 按 Windows 11 设计规范重做）。
+      这里只定义默认资源；ThemeService 会在启动/主题变化时覆盖颜色 Brush，
+      卡片控件通过 DynamicResource 自动跟随。
+
+      v1.9.0 的三处关键改动：
+      ① 托盘菜单的 MenuItem 模板全部重写：32px 行高、4px 圆角高亮、圆角弹出层、
+         勾选项用强调色竖条（Win11 的 toggle 样式），不再是 Aero2 的方角灰底；
+      ② 子菜单弹出层自带圆角 + 柔和投影 + 4px 内边距（原来的方角白框一眼就能看出是旧样式）；
+      ③ 滑块换成参考图的样式：14px 圆角轨道、强调色填充、白色圆形滑块。
+    -->
+    <FontFamily x:Key="FluentFontFamily">Segoe UI Variable Text, Microsoft YaHei UI, Segoe UI</FontFamily>
+    <Color x:Key="NameShadowColor">#CC000000</Color>
+
+    <!-- 卡片底色：浅色主题的初值（ThemeService 启动后会覆盖成实际主题）。 -->
+    <LinearGradientBrush x:Key="CardBackgroundBrush" StartPoint="0,0" EndPoint="0,1">
+        <GradientStop Color="#E8FFFFFF" Offset="0" />
+        <GradientStop Color="#DCF1F4F9" Offset="1" />
+    </LinearGradientBrush>
+    <SolidColorBrush x:Key="CardBorderBrush" Color="#00000000" />
+    <SolidColorBrush x:Key="CardTextBrush" Color="#202328" />
+    <SolidColorBrush x:Key="CardTextSecondaryBrush" Color="#5A606A" />
+    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#F4F6FA" />
+    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#B7BDC8" />
+    <SolidColorBrush x:Key="AccentBrush" Color="#4CC2FF" />
+    <SolidColorBrush x:Key="AccentSoftBrush" Color="#384CC2FF" />
+    <SolidColorBrush x:Key="MenuBackgroundBrush" Color="#F2202328" />
+    <SolidColorBrush x:Key="MenuBorderBrush" Color="#30FFFFFF" />
+    <SolidColorBrush x:Key="MenuHoverBrush" Color="#22FFFFFF" />
+    <SolidColorBrush x:Key="MenuHoverStrongBrush" Color="#30FFFFFF" />
+    <!-- v1.10.0：单选项“已选中”的整行底色，比悬停更明显、比强调色更淡。 -->
+    <SolidColorBrush x:Key="MenuSelectedBrush" Color="#264CC2FF" />
+    <SolidColorBrush x:Key="MenuSeparatorBrush" Color="#22FFFFFF" />
+    <SolidColorBrush x:Key="TileHoverBrush" Color="#2CFFFFFF" />
+    <SolidColorBrush x:Key="SelectionBrush" Color="#404CC2FF" />
+    <SolidColorBrush x:Key="ThumbBackgroundBrush" Color="#2EFFFFFF" />
+    <SolidColorBrush x:Key="ResizeHintBackgroundBrush" Color="#E6202328" />
+    <SolidColorBrush x:Key="NameForegroundBrush" Color="#FFFFFFFF" />
+    <SolidColorBrush x:Key="NameOutlineBrush" Color="#E6000000" />
+    <SolidColorBrush x:Key="PanelBorderBrush" Color="#50FFFFFF" />
+    <SolidColorBrush x:Key="SnapGuideBrush" Color="#F04CC2FF" />
+
+    <!-- 滑块：底槽 / 已选填充 / 拇指。 -->
+    <SolidColorBrush x:Key="SliderTrackBrush" Color="#669A9A9A" />
+    <SolidColorBrush x:Key="SliderFillBrush" Color="#4CC2FF" />
+    <SolidColorBrush x:Key="SliderThumbBrush" Color="#FFFFFFFF" />
+
+    <!-- 圆形/图标按钮：克制悬停、无重边框。 -->
+    <Style x:Key="FluentIconButtonStyle" TargetType="Button">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="BorderThickness" Value="0" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Cursor" Value="Hand" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="Chrome"
+                            Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="8">
+                        <ContentPresenter HorizontalAlignment="Center"
+                                          VerticalAlignment="Center"
+                                          Margin="{TemplateBinding Padding}" />
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource TileHoverBrush}" />
+                        </Trigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource AccentSoftBrush}" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!--
+      托盘/卡片右键菜单容器：圆角 8、1px 描边、4px 内边距（与 Win11 系统菜单一致）。
+      Padding 让高亮块四周留出空隙，看起来才是“圆角悬浮块”而不是整行变色。
+    -->
+    <Style x:Key="TrayContextMenuStyle" TargetType="ContextMenu">
+        <Setter Property="Background" Value="{DynamicResource MenuBackgroundBrush}" />
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource MenuBorderBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="Padding" Value="4" />
+        <Setter Property="FontFamily" Value="{StaticResource FluentFontFamily}" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="HasDropShadow" Value="True" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ContextMenu">
+                    <Border Background="{TemplateBinding Background}"
+                            BorderBrush="{TemplateBinding BorderBrush}"
+                            BorderThickness="{TemplateBinding BorderThickness}"
+                            CornerRadius="8"
+                            Padding="{TemplateBinding Padding}"
+                            SnapsToDevicePixels="True">
+                        <Border.Effect>
+                            <DropShadowEffect Color="#000000" BlurRadius="18" ShadowDepth="3"
+                                              Direction="270" Opacity="0.22" />
+                        </Border.Effect>
+                        <StackPanel IsItemsHost="True"
+                                    KeyboardNavigation.DirectionalNavigation="Cycle" />
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- 菜单里的小标题/说明文字。 -->
+    <Style x:Key="MenuLabelStyle" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="12" />
+        <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+        <Setter Property="Margin" Value="2,0,2,4" />
+    </Style>
+
+    <Style x:Key="MenuHintStyle" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="10.5" />
+        <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}" />
+        <Setter Property="TextWrapping" Value="Wrap" />
+        <Setter Property="Margin" Value="2,4,2,0" />
+    </Style>
+
+    <!--
+      菜单项模板（Win11，v1.10.0 重做状态表达）：
+        · 行高 32、左右内边距 11/9；
+        · 悬停 = 4px 圆角悬浮块（MenuHoverBrush）；
+        · **单选已选** = 整行淡强调色底（MenuSelectedBrush）+ 左侧 3×16 强调色竖条 + 文字用强调色，
+          三者同时出现，扫一眼就能看出当前选的是哪一项；
+        · **开关项**（MenuSwitch.IsSwitch=True）= 右侧 30×16 胶囊开关，开为强调色、白点靠右，
+          关为灰轨、白点靠左——和“选中/未选中”在形状上完全不同，不会混淆；
+        · **子菜单父项** = 右侧灰色小字显示当前值（MenuValue.Text），收起时也能读到设置；
+        · 子菜单箭头是 Path 绘制的 chevron；子菜单弹出层圆角 8 + 阴影 + 4px 内边距。
+    -->
+    <Style TargetType="MenuItem">
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="MinHeight" Value="32" />
+        <Setter Property="Padding" Value="11,6" />
+        <Setter Property="FontFamily" Value="{StaticResource FluentFontFamily}" />
+        <Setter Property="FontSize" Value="13" />
+        <Setter Property="SnapsToDevicePixels" Value="True" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="MenuItem">
+                    <Grid SnapsToDevicePixels="True">
+                        <Border x:Name="Highlight"
+                                Margin="2,1"
+                                CornerRadius="4"
+                                Background="Transparent" />
+
+                        <!-- 单选已选项的整行底色：由代码下发（MenuSwitch.SelectedBrush），
+                             与左侧竖条一起出现，形成“选中”语义。 -->
+                        <Border x:Name="SelectedFill"
+                                Margin="2,1"
+                                CornerRadius="4"
+                                Background="{Binding Path=(controls:MenuSwitch.SelectedBrush), RelativeSource={RelativeSource TemplatedParent}}"
+                                Visibility="Collapsed"
+                                IsHitTestVisible="False" />
+
+                        <!-- 勾选指示条：只在“单选项已选”时显示。 -->
+                        <Border x:Name="CheckBar"
+                                Width="3"
+                                Height="16"
+                                CornerRadius="1.5"
+                                HorizontalAlignment="Left"
+                                VerticalAlignment="Center"
+                                Margin="4,0,0,0"
+                                Background="{DynamicResource AccentBrush}"
+                                Visibility="Collapsed"
+                                IsHitTestVisible="False" />
+
+                        <Grid Margin="{TemplateBinding Padding}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+
+                            <ContentPresenter x:Name="HeaderHost"
+                                              Grid.Column="0"
+                                              ContentSource="Header"
+                                              RecognizesAccessKey="True"
+                                              VerticalAlignment="Center"
+                                              HorizontalAlignment="Left" />
+
+                            <!-- 子菜单父项的“当前值”：文本为空时整块收起，不占位。 -->
+                            <TextBlock x:Name="ValueText"
+                                       Grid.Column="1"
+                                       Margin="12,0,2,0"
+                                       VerticalAlignment="Center"
+                                       FontSize="11.5"
+                                       Foreground="{DynamicResource TextSecondaryBrush}"
+                                       TextTrimming="CharacterEllipsis"
+                                       MaxWidth="150"
+                                       Text="{Binding Path=(controls:MenuValue.Text), RelativeSource={RelativeSource TemplatedParent}}">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock">
+                                        <Style.Triggers>
+                                            <Trigger Property="Text" Value="">
+                                                <Setter Property="Visibility" Value="Collapsed" />
+                                            </Trigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+
+                            <!-- 开关：30×16 胶囊 + 12px 圆点。“开”的轨道色由代码下发，
+                                 这里用一层单独的 Border 盖上去，只切换可见性，避免在触发器里取资源。 -->
+                            <Grid x:Name="SwitchHost"
+                                  Grid.Column="2"
+                                  Width="30" Height="16"
+                                  Margin="12,0,0,0"
+                                  VerticalAlignment="Center"
+                                  Visibility="Collapsed"
+                                  IsHitTestVisible="False">
+                                <Border x:Name="SwitchTrack"
+                                        CornerRadius="8"
+                                        Background="{DynamicResource SliderTrackBrush}" />
+                                <Border x:Name="SwitchOnTrack"
+                                        CornerRadius="8"
+                                        Background="{Binding Path=(controls:MenuSwitch.OnBrush), RelativeSource={RelativeSource TemplatedParent}}"
+                                        Visibility="Collapsed" />
+                                <Ellipse x:Name="SwitchKnob"
+                                         Width="12" Height="12"
+                                         Fill="{DynamicResource SliderThumbBrush}"
+                                         HorizontalAlignment="Left"
+                                         VerticalAlignment="Center"
+                                         Margin="2,0,0,0" />
+                            </Grid>
+
+                            <!-- 子菜单箭头 -->
+                            <Path x:Name="Arrow"
+                                  Grid.Column="3"
+                                  Width="8" Height="8"
+                                  Margin="10,0,0,0"
+                                  VerticalAlignment="Center"
+                                  Data="M 1,1 L 5,5 L 1,9"
+                                  Stroke="{DynamicResource TextSecondaryBrush}"
+                                  StrokeThickness="1.4"
+                                  StrokeStartLineCap="Round"
+                                  StrokeEndLineCap="Round"
+                                  Visibility="Collapsed" />
+
+                        </Grid>
+
+                        <Popup x:Name="PART_Popup"
+                               AllowsTransparency="True"
+                               Focusable="False"
+                               IsOpen="{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}}"
+                               Placement="Right"
+                               HorizontalOffset="-4"
+                               VerticalOffset="-8"
+                               PopupAnimation="Fade">
+                            <Border x:Name="SubMenuBorder"
+                                    Background="{DynamicResource MenuBackgroundBrush}"
+                                    BorderBrush="{DynamicResource MenuBorderBrush}"
+                                    BorderThickness="1"
+                                    CornerRadius="8"
+                                    Padding="4"
+                                    Margin="0,0,8,8"
+                                    MinWidth="150"
+                                    SnapsToDevicePixels="True">
+                                <Border.Effect>
+                                    <DropShadowEffect Color="#000000" BlurRadius="18" ShadowDepth="3"
+                                                      Direction="270" Opacity="0.22" />
+                                </Border.Effect>
+                                <StackPanel IsItemsHost="True"
+                                            KeyboardNavigation.DirectionalNavigation="Cycle" />
+                            </Border>
+                        </Popup>
+                    </Grid>
+
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsHighlighted" Value="True">
+                            <Setter TargetName="Highlight" Property="Background"
+                                    Value="{DynamicResource MenuHoverBrush}" />
+                        </Trigger>
+
+                        <!-- 单选项已选：淡底 + 竖条 + 强调色文字（开关项不参与，避免双重表达）。 -->
+                        <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                                <Condition Property="IsChecked" Value="True" />
+                                <Condition Property="controls:MenuSwitch.IsSwitch" Value="False" />
+                            </MultiTrigger.Conditions>
+                            <Setter TargetName="SelectedFill" Property="Visibility" Value="Visible" />
+                            <Setter TargetName="CheckBar" Property="Visibility" Value="Visible" />
+                            <Setter Property="Foreground" Value="{DynamicResource AccentBrush}" />
+                        </MultiTrigger>
+
+                        <!-- 开关项：右侧显示胶囊开关，并按开/关改变轨道与圆点位置。 -->
+                        <Trigger Property="controls:MenuSwitch.IsSwitch" Value="True">
+                            <Setter TargetName="SwitchHost" Property="Visibility" Value="Visible" />
+                        </Trigger>
+                        <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                                <Condition Property="controls:MenuSwitch.IsSwitch" Value="True" />
+                                <Condition Property="IsChecked" Value="True" />
+                            </MultiTrigger.Conditions>
+                            <Setter TargetName="SwitchOnTrack" Property="Visibility" Value="Visible" />
+                            <Setter TargetName="SwitchKnob" Property="HorizontalAlignment" Value="Right" />
+                            <Setter TargetName="SwitchKnob" Property="Margin" Value="0,0,2,0" />
+                        </MultiTrigger>
+
+                        <!-- 有子项时显示箭头，并把弹出层挂到右侧 -->
+                        <Trigger Property="Role" Value="SubmenuHeader">
+                            <Setter TargetName="Arrow" Property="Visibility" Value="Visible" />
+                        </Trigger>
+                        <Trigger Property="Role" Value="TopLevelHeader">
+                            <Setter TargetName="Arrow" Property="Visibility" Value="Collapsed" />
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.45" />
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style TargetType="Separator">
+        <Setter Property="Height" Value="1" />
+        <Setter Property="Margin" Value="8,5" />
+        <Setter Property="Background" Value="{DynamicResource MenuSeparatorBrush}" />
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Separator">
+                    <Border Height="1" Background="{TemplateBinding Background}" />
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!--
+      滑块样式已改为自绘控件 Controls/MiniSlider（圆角轨道 + 强调色已选段 + 白色圆形滑块）。
+      不用 ControlTemplate 的原因：菜单在弹出层里，DynamicResource 与模板部件解析都不稳定，
+      实测会出现“已选段填充消失”，自绘图元没有这个问题、外观也更贴近参考图。
+    -->
+
+    <!-- 滚动条保持细窄，不抢视觉。 -->
+    <Style TargetType="ScrollBar">
+        <Setter Property="Width" Value="8" />
+        <Setter Property="Background" Value="Transparent" />
+    </Style>
+</ResourceDictionary>
