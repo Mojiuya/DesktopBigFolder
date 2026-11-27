@@ -175,6 +175,24 @@ public static class GridLayoutCalculator
     }
 
     /// <summary>
+    /// 缩略区的完整几何（v1.14.1）：小图标边长 + 外框宽高。
+    ///
+    /// 关键约束：<c>Width = columns×icon + (columns−1)×gap</c>（高度同理）。
+    /// 旧实现每列都是「图标 + 缝隙」，n 列比可见内容多出一个末端缝隙，
+    /// 多出来的 3 px 溢出外框后被裁掉——屏幕上就是缩略图标右下被切成直角。
+    /// 外框、Grid、列宽现在都由这里给值，盒内零溢出，不可能再被裁。
+    /// </summary>
+    public static (double Icon, double Width, double Height) ThumbnailLayout(
+        double iconSize, int rows, int columns, double gap, int count)
+    {
+        if (iconSize <= 0 || rows <= 0 || columns <= 0) return (8, 0, 0);
+        double icon = ThumbnailIconSize(iconSize, rows, columns, gap, count);
+        return (icon,
+            columns * icon + (columns - 1) * gap,
+            rows * icon + (rows - 1) * gap);
+    }
+
+    /// <summary>
     /// 根据鼠标拖拽的像素增量推导行列数，供 C1 尺寸调整使用。
     /// 以起始单元格步长为基准，至少保证总格数 ≥ 2，最大 6×6。
     /// </summary>

@@ -1,6 +1,7 @@
 <UserControl x:Class="DesktopBigFolder.Views.BigFolderCard"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:DesktopBigFolder.Controls"
              x:Name="Root"
              Background="Transparent"
              AllowDrop="False"
@@ -30,11 +31,19 @@
                 HorizontalAlignment="Left"
                 VerticalAlignment="Top"
                 BorderThickness="0"
-                Background="{DynamicResource CardBackgroundBrush}"
+                Background="Transparent"
                 ClipToBounds="True"
                 Cursor="SizeAll"
                 SnapsToDevicePixels="True">
             <Grid>
+                <!-- v1.14.0：液态玻璃层。铺在内容最底下，负责模糊底、色调、光泽、
+                     高光边与外暗线（配方参考 wisland）。不参与命中测试，
+                     卡片原有的拖动/拉伸/单击判断全部不受影响。
+                     主题未提供玻璃画刷时（GlassTint=null），代码会把它折叠并改用旧底色。 -->
+                <controls:GlassSurface x:Name="Glass"
+                                       IsHitTestVisible="False"
+                                       SnapsToDevicePixels="True" />
+
                 <!-- 网格由代码按 B1 顺序生成；名字不占网格空间。 -->
                 <Grid x:Name="CellGrid" />
 

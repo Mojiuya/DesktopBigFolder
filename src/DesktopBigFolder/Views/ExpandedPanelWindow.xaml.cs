@@ -119,6 +119,21 @@ public partial class ExpandedPanelWindow : Window
     /// <summary>当前正在显示的箭头方向：0 = 都没显示。</summary>
     private int _flipHintShown;
 
+    // ---- v1.14.1：拖到“放回桌面”投放区 ----
+
+    /// <summary>投放区闪烁是否已经开始（只闪一次，不会因为指针抖动重播）。</summary>
+    private bool _dropZoneFlashStarted;
+
+    /// <summary>
+    /// 已进入“桌面投放”模式：面板窗口淡到全透明但**不隐藏**。
+    /// 不隐藏是为了保住鼠标捕获——一旦 Hide()，捕获立刻释放，
+    /// 拖动会被判成取消，用户就没法把图标拖到别的卡片上了。
+    /// </summary>
+    private bool _desktopDropArmed;
+
+    /// <summary>最近一次拖动的屏幕坐标（进入投放模式时给幽灵窗口定位）。</summary>
+    private Point _lastDragScreenPoint;
+
     /// <summary>当前这一侧是否还能继续翻页（决定箭头是实心还是淡影）。</summary>
     private bool _flipHintAvailable = true;
 
@@ -148,8 +163,17 @@ public partial class ExpandedPanelWindow : Window
     public event Action<BigFolderModel, IconReference, Point>? ItemContextMenuRequested;
     public event Action<BigFolderModel, string[]>? FilesDropped;
 
-    /// <summary>图标被拖出整个视图并在外面松手；App 据此把文件移回桌面并移除条目。</summary>
-    public event Action<BigFolderModel, IconReference>? ItemDraggedOut;
+    /// <summary>
+    /// 图标被拖出整个视图并在外面松手（v1.14.1：带屏幕坐标）。
+    /// App 先判断落点是否另一个大文件夹，是则移动条目，否则移回桌面。
+    /// </summary>
+    public event Action<BigFolderModel, IconReference, Point>? ItemDraggedOut;
+
+    /// <summary>v1.14.1：拖动中的屏幕坐标；面板淡出后 App 用它高亮“松手会落入”的卡片。</summary>
+    public event Action<BigFolderModel, IconReference, Point>? ItemDragMoved;
+
+    /// <summary>v1.14.1：拖动被取消；App 清掉跨卡片高亮。</summary>
+    public event Action<BigFolderModel>? ItemDragCanceled;
 
     /// <summary>视图内拖动改变了条目顺序；顺序即配置里的 Items 顺序，App 需要落盘。</summary>
     public event Action<BigFolderModel>? OrderChanged;
@@ -836,6 +860,10 @@ public partial class ExpandedPanelWindow : Window
     /// <summary>把所有动画停掉并复位到最终态（收起结束、重复打开前都会调用）。</summary>
     private void ResetVisualState()
     {
+        // v1.14.1：投放模式会把整个窗口淡到 0，复位时必须一起恢复。
+        BeginAnimation(OpacityProperty, null);
+        Opacity = 1;
+
         RootLayer.BeginAnimation(OpacityProperty, null);
         RootLayer.Opacity = 1;
 
@@ -968,12 +996,30 @@ public partial class ExpandedPanelWindow : Window
         _dragOriginSlot = _folder.Items.IndexOf(item) - _page * _layout.PerPage;
         _dragTargetSlot = _dragOriginSlot;
         if (_dragOriginSlot >= 0) ShowIndicator(_dragOriginSlot);
+        // v1.14.1：每次拖动都从“正常模式”开始，投放区淡入待命。
+        _desktopDropArmed = false;
+        _dropZoneFlashStarted = false;
+        _lastDragScreenPoint = PointToScreen(new Point(0, 0));
+        DesktopDropZone.BeginAnimation(OpacityProperty, null);
+        DesktopDropZone.Opacity = 0;
+        FadeHint(DesktopDropZone, 1, 160);
         LogService.Info($"展开视图：开始拖动 {item.DisplayName}（第 {_page + 1} 页，槽位 {_dragOriginSlot + 1}）。");
     }
 
     private void OnTileDragMoved(IconReference item, Point screenPoint)
     {
         if (!ReferenceEquals(_dragItem, item) || _folder is null) return;
+
+        _lastDragScreenPoint = screenPoint;
+
+        // v1.14.1：已经进入“桌面投放”模式——面板是透明的，拖动只剩幽灵窗口在跟手；
+        // 这里不再算落点/翻页，只把坐标交给 App 去做卡片高亮。
+        if (_desktopDropArmed)
+        {
+            DragGhostWindow.MoveTo(screenPoint, VisualTreeHelper.GetDpi(this));
+            ItemDragMoved?.Invoke(_folder, item, screenPoint);
+            return;
+        }
 
         Point local;
         try { local = SlotCanvas.PointFromScreen(screenPoint); }
@@ -997,6 +1043,93 @@ public partial class ExpandedPanelWindow : Window
 
         // v1.13.0：拖到网格左右两侧的空白里＝想换页。
         UpdatePageFlip(local.X);
+
+        // v1.14.1：进入屏幕下方的“放回桌面”投放区 → 闪两下后自动淡出面板。
+        if (!_dropZoneFlashStarted && IsInsideDropZone(screenPoint)) BeginDropZoneFlash();
+    }
+
+    // ---------------------------------------------------------------------
+    // v1.14.1：拖到下方投放区 → 回到桌面 / 改投别的大文件夹
+    // ---------------------------------------------------------------------
+
+    /// <summary>指针是否落在投放区（外扩 16 DIP，稍微好瞄准一点）。</summary>
+    private bool IsInsideDropZone(Point screenPoint)
+    {
+        if (DesktopDropZone.ActualWidth <= 0 || DesktopDropZone.ActualHeight <= 0) return false;
+        try
+        {
+            var local = DesktopDropZone.PointFromScreen(screenPoint);
+            const double pad = 16;
+            return local.X >= -pad && local.Y >= -pad &&
+                   local.X <= DesktopDropZone.ActualWidth + pad &&
+                   local.Y <= DesktopDropZone.ActualHeight + pad;
+        }
+        catch { return false; }
+    }
+
+    /// <summary>
+    /// 投放区闪两下（1→0.3→1→0.3→1），闪完把面板淡出。
+    /// “先闪再收”是刻意的：直接消失会让人以为程序崩了，
+    /// 闪两下等于确认“我知道你想放回桌面，正在让开”。
+    /// </summary>
+    private void BeginDropZoneFlash()
+    {
+        if (_dropZoneFlashStarted) return;
+        _dropZoneFlashStarted = true;
+        LogService.Info("展开视图：指针进入“放回桌面”投放区，闪烁两下后自动淡出面板。");
+
+        var flash = new DoubleAnimationUsingKeyFrames
+        {
+            Duration = TimeSpan.FromMilliseconds(760)
+        };
+        flash.KeyFrames.Add(new LinearDoubleKeyFrame(1.0, KeyTime.FromPercent(0)));
+        flash.KeyFrames.Add(new LinearDoubleKeyFrame(0.28, KeyTime.FromPercent(0.16)));
+        flash.KeyFrames.Add(new LinearDoubleKeyFrame(1.0, KeyTime.FromPercent(0.36)));
+        flash.KeyFrames.Add(new LinearDoubleKeyFrame(0.28, KeyTime.FromPercent(0.60)));
+        flash.KeyFrames.Add(new LinearDoubleKeyFrame(1.0, KeyTime.FromPercent(0.80)));
+        flash.KeyFrames.Add(new LinearDoubleKeyFrame(0.72, KeyTime.FromPercent(1)));
+        flash.Completed += (_, _) => ArmDesktopDrop();
+
+        DesktopDropZone.BeginAnimation(OpacityProperty, flash);
+    }
+
+    /// <summary>
+    /// 淡出面板但保持窗口可见（Opacity=0），以便继续持有鼠标捕获。
+    /// 同时弹一个“幽灵图标”跟手，否则用户看不到自己正在拖的东西。
+    /// </summary>
+    private void ArmDesktopDrop()
+    {
+        if (_desktopDropArmed || _dragTile is null || _dragItem is null) return;
+        _desktopDropArmed = true;
+        HideFlipHint();
+        HideIndicator();
+
+        try
+        {
+            DragGhostWindow.Begin(_dragItem, _lastDragScreenPoint, VisualTreeHelper.GetDpi(this));
+        }
+        catch (Exception ex)
+        {
+            LogService.Warn($"投放跟随窗口创建失败：{ex.GetType().Name}");
+        }
+
+        var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(170))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseIn }
+        };
+        BeginAnimation(OpacityProperty, fade);
+        LogService.Info("展开视图：面板已淡出，可直接松手回桌面或拖到另一个大文件夹。");
+    }
+
+    /// <summary>立即收起（不播淡出动画）：投放模式下面板本来就是透明的，再淡一次会闪。</summary>
+    private void HidePanelInstant()
+    {
+        BeginAnimation(OpacityProperty, null);
+        Opacity = 0;
+        _closing = false;
+        Hide();
+        ResetVisualState();
+        BackdropService.ClearCache();
     }
 
     /// <summary>把网格外的点钳回网格边缘，取出它对应的槽位。</summary>
@@ -1264,6 +1397,20 @@ public partial class ExpandedPanelWindow : Window
 
     private void OnTileDragDropped(IconReference item, Point screenPoint, bool insideWindow)
     {
+        // v1.14.1：投放模式下面板是透明的一整屏，insideWindow 永远为 true，
+        // 必须先走这条分支：落点由 App 用屏幕坐标判断（另一个大文件夹 or 桌面）。
+        if (_desktopDropArmed)
+        {
+            var dropFolder = _folder;
+            _desktopDropArmed = false;
+            DragGhostWindow.End();
+            ResetDragState();
+            HidePanelInstant();
+            LogService.Info($"展开视图：投放模式松手，落点 ({screenPoint.X:0},{screenPoint.Y:0})。");
+            if (dropFolder is not null) ItemDraggedOut?.Invoke(dropFolder, item, screenPoint);
+            return;
+        }
+
         var tile = _dragTile;
         var folder = _folder;
         bool detached = _dragTileDetached;
@@ -1280,7 +1427,7 @@ public partial class ExpandedPanelWindow : Window
             if (detached) SlotCanvas.Children.Remove(tile);
             tile.SetDraggingVisual(false);
             tile.ResetOffset();
-            ItemDraggedOut?.Invoke(folder, item);
+            ItemDraggedOut?.Invoke(folder, item, screenPoint);
             return;
         }
 
@@ -1344,6 +1491,7 @@ public partial class ExpandedPanelWindow : Window
         }
 
         ResetDragState();
+        if (_folder is not null) ItemDragCanceled?.Invoke(_folder);
         if (tile is null) return;
         tile.SetDraggingVisual(false);
         if (detached)
@@ -1374,6 +1522,16 @@ public partial class ExpandedPanelWindow : Window
         StopFlipTimer();
         HideFlipHint();
         HideIndicator();
+
+        // v1.14.1：投放模式的收尾。面板可能被淡到 0（透明但仍在捕获鼠标），
+        // 这里必须把不透明度恢复，否则下次展开会是一整屏“看不见”的窗口。
+        _desktopDropArmed = false;
+        _dropZoneFlashStarted = false;
+        DesktopDropZone.BeginAnimation(OpacityProperty, null);
+        DesktopDropZone.Opacity = 0;
+        DragGhostWindow.End();
+        BeginAnimation(OpacityProperty, null);
+        Opacity = 1;
     }
 
     /// <summary>

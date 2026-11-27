@@ -209,6 +209,57 @@ internal sealed class VaultService
         return restored;
     }
 
+    /// <summary>
+    /// v1.14.1：把一个保管库条目在**大文件夹之间**移动。
+    ///
+    /// 保管库按 <c>folder.Id</c> 分目录存放，换文件夹必须把文件一起搬过去；
+    /// 只改条目归属会让 VaultRelativePath 继续指向旧目录，下次启动被当成失效条目，
+    /// 文件就“消失”在旧 folderId 目录里了。
+    /// </summary>
+    public bool TryRelocate(IconReference item, BigFolderModel target, out string error)
+    {
+        error = string.Empty;
+        if (item is null || item.Storage != ItemStorage.Vault) return true;
+
+        _gate.Wait();
+        try
+        {
+            var stored = ResolveVaultPath(item);
+            if (stored is null || (!File.Exists(stored) && !Directory.Exists(stored)))
+            {
+                // 保管库里已经没有文件：按纯引用处理，别留下“假保管库”状态。
+                item.VaultRelativePath = string.Empty;
+                item.Storage = ItemStorage.Reference;
+                item.InVault = false;
+                return true;
+            }
+
+            var directory = Path.Combine(Root, target.Id);
+            Directory.CreateDirectory(directory);
+            bool isDirectory = Directory.Exists(stored);
+            var name = Path.GetFileName(stored.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            var destination = BuildUniquePath(directory, name, isDirectory);
+            if (!TryMovePath(stored, destination, out error))
+                return false;
+
+            item.VaultRelativePath = Path.GetRelativePath(Root, destination);
+            item.SourcePath = destination;
+            item.InVault = true;
+            LogService.Info($"保管库条目已换文件夹：{name} → {item.VaultRelativePath}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.GetType().Name;
+            LogService.Warn($"保管库条目换文件夹失败：{item.DisplayName}；{error}");
+            return false;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     /// <summary>还原全部条目；程序退出时用 keepStorage=true 保留“应收纳”状态。</summary>
     public int RestoreAll(IEnumerable<BigFolderModel> folders, bool keepStorage)
     {

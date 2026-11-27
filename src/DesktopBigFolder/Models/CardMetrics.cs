@@ -54,6 +54,17 @@ public sealed record CardMetrics(
     public const double ThumbnailGap = 3;
 
     /// <summary>
+    /// 角落缩放手柄沿对角线的内推距离（v1.14.1）。
+    ///
+    /// 卡片是分层窗口：**alpha = 0 的像素对鼠标是穿透的**。
+    /// 圆角 r 的 45° 弧点距角 0.293r，圆角越大，方形角落落在透明区里越多；
+    /// 把 16×16 手柄的中心放到弧点上（内推 0.293r − 8），
+    /// 手柄就整块压在可见像素上——圆角调到 60 px 也能拖行列。
+    /// </summary>
+    public static double CornerGripInset(double radius, double gripSize = 16)
+        => Math.Max(0, radius * 0.293 - gripSize / 2);
+
+    /// <summary>
     /// 圆角相对卡片短边的上限比例。
     /// 60 的固定圆角放到 112 高的 1×2 卡片上会变成“胶囊”，与 3×3 的圆角矩形
     /// 完全不是同一种形状；收在 0.34 以内，小卡片仍是圆角矩形，看起来才整齐。

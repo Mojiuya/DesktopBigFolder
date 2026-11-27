@@ -83,6 +83,12 @@ Write-Host ("发布完成：{0} ({1:N1} MiB)" -f $exe, ((Get-Item $exe).Length /
 
 if (-not $NoSelfTest) {
     Write-Step '运行无 UI 自测（B1/C4/A3/路径安全）'
+    # v1.14.0：自测改用 publish 的输入产物（非单文件 exe）。
+    # 单文件 exe 启动时要解压到 %TEMP%\.net\DesktopBigFolder\<id>；用户正开着程序时
+    # 同名 bundle 的解压目录被占用，进程会以 exit 160 秒退，而 Start-Process -Wait
+    # 可能一直挂着——表现为“自测卡住、打包不动”。非单文件产物不经过解压，代码同源。
+    $testExe = Join-Path $root 'src\DesktopBigFolder\bin\Release\net8.0-windows\win-x64\DesktopBigFolder.exe'
+    if (-not (Test-Path $testExe)) { $testExe = $exe }
     $testData = Join-Path $root 'build\selftest-data'
     if (Test-Path $testData) { Remove-Item $testData -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $testData | Out-Null
@@ -91,7 +97,7 @@ if (-not $NoSelfTest) {
     $selftestLog = Join-Path $root 'selftest.log'
     if (Test-Path $selftestLog) { Remove-Item $selftestLog -Force }
 
-    $proc = Start-Process -FilePath $exe -ArgumentList '--selftest' -WorkingDirectory $root -PassThru -Wait
+    $proc = Start-Process -FilePath $testExe -ArgumentList '--selftest' -WorkingDirectory $root -PassThru -Wait
     $env:DESKTOPBIGFOLDER_DATA_DIR = $oldData
 
     $dataLog = Join-Path $testData 'selftest.log'

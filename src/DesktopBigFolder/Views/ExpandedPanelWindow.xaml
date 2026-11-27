@@ -91,6 +91,43 @@
                         Orientation="Horizontal"
                         HorizontalAlignment="Center"
                         VerticalAlignment="Center" />
+
+            <!-- v1.14.1：拖动图标时出现在屏幕下方的“放回桌面”投放区。
+                 虚线圈 + 半透明底只在拖动期间可见：指针进入后闪两下，
+                 面板随即淡出，用户可以直接松手（回桌面）或改投别的大文件夹。
+                 不参与命中测试：判定由代码按屏幕坐标做，避免抢走拖动的鼠标捕获。 -->
+            <Grid x:Name="DesktopDropZone"
+                  Grid.Row="1"
+                  Width="300"
+                  Height="96"
+                  HorizontalAlignment="Center"
+                  VerticalAlignment="Bottom"
+                  Margin="0,0,0,12"
+                  Opacity="0"
+                  IsHitTestVisible="False">
+                <Rectangle RadiusX="26" RadiusY="26"
+                           Fill="#38000000"
+                           Stroke="#CCFFFFFF"
+                           StrokeThickness="2"
+                           StrokeDashArray="3 2.2"
+                           StrokeDashCap="Round" />
+                <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
+                    <TextBlock Text="放回桌面"
+                               FontSize="17"
+                               FontWeight="SemiBold"
+                               Foreground="White"
+                               TextAlignment="Center">
+                        <TextBlock.Effect>
+                            <DropShadowEffect Color="Black" BlurRadius="10" ShadowDepth="1.5" Opacity="0.6" />
+                        </TextBlock.Effect>
+                    </TextBlock>
+                    <TextBlock Text="松手即退出大文件夹"
+                               FontSize="11.5"
+                               Margin="0,4,0,0"
+                               Foreground="#CCFFFFFF"
+                               TextAlignment="Center" />
+                </StackPanel>
+            </Grid>
         </Grid>
     </Grid>
 </Window>

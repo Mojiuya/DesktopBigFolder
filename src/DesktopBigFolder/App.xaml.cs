@@ -113,6 +113,30 @@ public partial class App : Application
                 return;
             }
 
+            // v1.14.0：离屏渲染液态玻璃预览（--glass-preview=<目录>）。
+            // 不创建窗口、不读配置、不启动托盘，只把玻璃配方合成成 PNG 就退出，
+            // 用于视觉比对与回归，也不打断正在运行的实例。
+            var glassArg = _startupArgs.FirstOrDefault(a =>
+                a.StartsWith("--glass-preview=", StringComparison.OrdinalIgnoreCase));
+            if (glassArg is not null)
+            {
+                try
+                {
+                    var dir = glassArg["--glass-preview=".Length..].Trim('"');
+                    var previewTheme = new ThemeService();
+                    previewTheme.Apply();
+                    GlassPreviewRenderer.Render(dir, previewTheme);
+                    previewTheme.Dispose();
+                    Shutdown(0);
+                }
+                catch (Exception ex)
+                {
+                    LogService.Error("玻璃预览渲染失败。", ex);
+                    Shutdown(1);
+                }
+                return;
+            }
+
             if (_startupArgs.Contains("--selftest", StringComparer.OrdinalIgnoreCase))
             {
                 var code = SelfTestRunner.Run(Path.Combine(AppPaths.Root, "selftest.log"));
@@ -311,6 +335,9 @@ public partial class App : Application
         if (ResolveAllOverlaps("启动") > 0) _configService.Save(_config);
 
         _theme = new ThemeService();
+        // v1.14.1：系统主题色/明暗在运行中变化时，卡片收不到 Application.Resources 的广播
+        // （卡片在独立 HwndSource 里），必须由这里把新调色板再逐张下发一次。
+        _theme.PaletteChanged += PushPaletteToWindows;
         _theme.SetCardTheme(_config.CardTheme);
         // v1.8.0：圆角缩放同理——它随调色板下发，晚设会让第一帧用满圆角再跳变。
         _theme.SetCornerRadiusScale(_config.CornerRadiusScale);
@@ -562,7 +589,9 @@ public partial class App : Application
             window.MoveCommitted += OnMoveCommitted;
             window.FilesDropped += (_, files) => AddFiles(folder, files);
             window.DeleteRequested += (_, f) => DeleteFolder(f);
-            window.ItemDraggedOut += (_, f, item) => OnItemDraggedOut(f, item);
+            window.ItemDraggedOut += (_, f, item, point) => OnItemDroppedOutside(f, item, point);
+            window.ItemDragMoved += (_, f, item, point) => OnItemDragMoved(f, item, point);
+            window.ItemDragCanceled += (_, _) => ClearDropHighlight();
             window.SetVisible(_cardsVisible);
             _windows.Add(window);
         }
@@ -889,8 +918,110 @@ public partial class App : Application
     /// 注意：这里不再对桌面文件发起 OLE 复制拖放，所以不会再弹出
     /// “源文件名与目标文件名相同”的系统提示（原实现在把 .lnk 拖回桌面时必然触发）。
     /// </summary>
-    private void OnItemDraggedOut(BigFolderModel folder, IconReference item)
-        => TakeOutItem(folder, item, "拖出");
+    // ---------------------------------------------------------------------
+    // v1.14.1：跨大文件夹拖动
+    // ---------------------------------------------------------------------
+
+    /// <summary>当前被高亮的“松手会落入”的文件夹（避免每次鼠标移动都重设所有卡片）。</summary>
+    private BigFolderModel? _highlightedDropFolder;
+
+    /// <summary>
+    /// 拖动中：找出指针下的大文件夹并高亮，让用户知道松手会把图标放进哪里。
+    /// 展开视图淡出后也走这里（卡片此时才重新可见）。
+    /// </summary>
+    private void OnItemDragMoved(BigFolderModel folder, IconReference item, Point screenPoint)
+        => UpdateDropHighlight(screenPoint, folder);
+
+    private void UpdateDropHighlight(Point screenPoint, BigFolderModel? exclude)
+    {
+        var target = FindFolderAtScreen(screenPoint, exclude);
+        if (ReferenceEquals(target, _highlightedDropFolder)) return;
+        _highlightedDropFolder = target;
+        foreach (var window in _windows)
+            window.SetDropTargetHighlight(target is not null && ReferenceEquals(window.Folder, target));
+    }
+
+    private void ClearDropHighlight()
+    {
+        if (_highlightedDropFolder is null) return;
+        _highlightedDropFolder = null;
+        foreach (var window in _windows) window.SetDropTargetHighlight(false);
+    }
+
+    /// <summary>
+    /// 由屏幕物理像素点找出覆盖它的大文件夹卡片。
+    /// 用窗口 HWND 的屏幕矩形判断，而不是 WPF 的逻辑坐标——
+    /// 多显示器不同缩放比例时，逻辑坐标与物理坐标并不等价。
+    /// </summary>
+    private BigFolderModel? FindFolderAtScreen(Point screenPoint, BigFolderModel? exclude)
+    {
+        foreach (var window in _windows)
+        {
+            if (!window.IsShown) continue;
+            if (exclude is not null && ReferenceEquals(window.Folder, exclude)) continue;
+            var hwnd = window.Handle;
+            if (hwnd == IntPtr.Zero) continue;
+            if (!NativeMethods.GetWindowRect(hwnd, out var rect)) continue;
+            if (screenPoint.X >= rect.Left && screenPoint.X < rect.Right &&
+                screenPoint.Y >= rect.Top && screenPoint.Y < rect.Bottom)
+                return window.Folder;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// 松手：落点在另一个大文件夹上就移动过去，否则仍按“取出到桌面”处理。
+    /// 两个大文件夹之间移动只是改变归属，文件本身不离开桌面/保管库。
+    /// </summary>
+    private void OnItemDroppedOutside(BigFolderModel folder, IconReference item, Point screenPoint)
+    {
+        var target = FindFolderAtScreen(screenPoint, folder);
+        ClearDropHighlight();
+        if (target is null)
+        {
+            TakeOutItem(folder, item, "拖出");
+            return;
+        }
+        MoveItemBetweenFolders(folder, target, item);
+    }
+
+    /// <summary>把条目从一个大文件夹移入另一个（保管库条目会同时搬运文件）。</summary>
+    private void MoveItemBetweenFolders(BigFolderModel from, BigFolderModel to, IconReference item)
+    {
+        if (_config.Locked || ReferenceEquals(from, to)) return;
+        if (!from.Items.Contains(item)) return;
+        // 目标已满（网格 6×6 上限）时拒绝，避免卡片越来越大。
+        if (to.Items.Count >= GridLayoutCalculator.MaxRows * GridLayoutCalculator.MaxColumns)
+        {
+            LogService.Warn($"跨大文件夹移动被拒绝：目标「{to.Name}」已满（{to.Items.Count} 项）。");
+            return;
+        }
+
+        if (item.Storage == ItemStorage.Vault)
+        {
+            string error = "保管库服务未初始化";
+            if (_vault is null || !_vault.TryRelocate(item, to, out error))
+            {
+                LogService.Warn($"跨大文件夹移动失败：{item.DisplayName}；{error}");
+                MessageBox.Show(
+                    $"无法把“{item.DisplayName}”移入“{to.Name}”。\n\n原因：{error}\n\n" +
+                    "图标仍在原大文件夹中，文件未丢失。",
+                    "移动失败", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+        }
+
+        from.Items.Remove(item);
+        to.Items.Add(item);
+        from.NotifyItemsChanged();
+        to.NotifyItemsChanged();
+        RefreshWindow(from);
+        RefreshWindow(to);
+        RebuildWatchers();
+        _panel?.Refresh();
+        ScheduleSave();
+        LogService.Info($"跨大文件夹移动：{item.DisplayName}「{from.Name}」→「{to.Name}」");
+    }
 
     /// <summary>失效引用被移除时恢复桌面图标，避免文件“消失”但大文件夹也不再显示。</summary>
     private void OnReferenceRemoved(IconReference item)
@@ -956,7 +1087,10 @@ public partial class App : Application
         panel.ItemActivated += ActivateItem;
         panel.ItemContextMenuRequested += ShowItemMenu;
         panel.FilesDropped += AddFiles;
-        panel.ItemDraggedOut += OnItemDraggedOut;
+        panel.ItemDraggedOut += OnItemDroppedOutside;
+        // v1.14.1：面板淡出后拖动仍在继续，指针下的卡片要跟着高亮。
+        panel.ItemDragMoved += OnItemDragMoved;
+        panel.ItemDragCanceled += _ => ClearDropHighlight();
         // v1.7.0：展开视图内拖动排序后，Items 顺序变了，需要落盘。
         panel.OrderChanged += _ => ScheduleSave();
         // v1.12.1：面板是一整屏的重型窗口（含全屏层与背景位图），收起后长期占着内存没有意义。
@@ -1427,6 +1561,18 @@ public partial class App : Application
     }
 
     /// <summary>
+    /// v1.14.1：系统明暗 / 系统主题色在运行中变化后，把重建好的调色板下发到每张卡片。
+    /// 卡片跑在独立 HwndSource 里，收不到 Application.Resources 的变更广播，
+    /// 只更新资源会让“跟随系统”看起来毫无反应。
+    /// </summary>
+    private void PushPaletteToWindows()
+    {
+        var palette = _theme?.Palette;
+        if (palette is null) return;
+        foreach (var window in _windows) window.SetTheme(palette);
+    }
+
+    /// <summary>
     /// v1.9.0（需求 9）：托盘“图标遮罩”切换。
     ///
     /// 遮罩只影响显示（OpacityMask），不动文件、不动布局，
@@ -1451,6 +1597,9 @@ public partial class App : Application
     private void OnWallpaperChanged()
     {
         BackdropService.InvalidateWallpaper();
+        // v1.14.0：卡片的玻璃底取自壁纸模糊瓦片，壁纸换了要把瓦片也丢掉；
+        // 下面的逐卡片 SetTheme → RefreshGlassBackdrop 会重新取到新瓦片。
+        GlassBackdropService.Invalidate();
         _theme?.RefreshWallpaperColor();
 
         // v1.13.6：壁纸取色不更新的根因就在这里——RefreshWallpaperColor 只重算了调色板

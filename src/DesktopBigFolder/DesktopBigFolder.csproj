@@ -28,14 +28,20 @@
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <InvariantGlobalization>false</InvariantGlobalization>
     <!--
+      v1.14.1 体积精简：自包含发布会把 .NET/WPF 的 13 套本地化资源
+      （ru/ja/pl/ko/it…每个约 1.3–1.5 MB）一起打进单文件，而本程序只有中文界面。
+      只保留简体中文，安装包因此小了一截；框架异常信息在其它语言下退回英文，不影响功能。
+    -->
+    <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
+    <!--
       v1.5.0 后台资源优化：常驻托盘程序只有一个 UI 线程、分配量很小，
       关闭并发 GC 可以省掉一个后台 GC 线程和它保留的堆段；
       工作站非并发 GC 的停顿在毫秒级，本程序的交互感受不到。
     -->
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
-    <Version>1.13.6</Version>
-    <FileVersion>1.13.6.0</FileVersion>
-    <InformationalVersion>1.13.6</InformationalVersion>
+    <Version>1.14.1</Version>
+    <FileVersion>1.14.1.0</FileVersion>
+    <InformationalVersion>1.14.1</InformationalVersion>
   </PropertyGroup>
 
   <ItemGroup>

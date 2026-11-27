@@ -133,10 +133,11 @@ public sealed class IconTile : Border
     public event Action<IconReference>? DragCanceled;
 
     /// <summary>
-    /// 拖出并松手落在本程序窗口之外时触发，语义是“取出大文件夹”。
-    /// App 收到后会把保管库里的文件移回桌面并移除该条目。
+    /// 拖出并松手落在本程序窗口之外时触发（v1.14.1：带上屏幕坐标）。
+    /// 语义不再只有“取出大文件夹”：App 会先看落点是不是**另一个大文件夹卡片**，
+    /// 是则把条目移过去；否则才移回桌面并移除该条目。
     /// </summary>
-    public event Action<IconReference>? TakeOutRequested;
+    public event Action<IconReference, Point>? TakeOutRequested;
 
     /// <summary>托盘“显示图标名字”开关；只影响文字与图标高度，不改变 B1 格子数量。</summary>
     public void SetNamesVisible(bool visible)
@@ -292,7 +293,7 @@ public sealed class IconTile : Border
         bool inside = IsInsideOwnWindow(screenPoint);
         DragCompleted?.Invoke(Item, screenPoint, inside);
         if (inside) return;
-        TakeOutRequested?.Invoke(Item);
+        TakeOutRequested?.Invoke(Item, screenPoint);
     }
 
     private void CancelDrag()

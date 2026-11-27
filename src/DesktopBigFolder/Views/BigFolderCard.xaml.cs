@@ -132,6 +132,11 @@ public partial class BigFolderCard : UserControl
         CardBorder.PreviewMouseLeftButtonDown += OnCardMoveDown;
         CardBorder.PreviewMouseMove += OnCardMoveMove;
         CardBorder.PreviewMouseLeftButtonUp += OnCardMoveUp;
+
+        // v1.14.0：玻璃表面的悬停提亮（wisland 的 hover 反馈）。
+        // 只改 GlassSurface.Hover 这个依赖属性，不碰布局、不改命中范围。
+        CardBorder.MouseEnter += (_, _) => AnimateGlassHover(1.0);
+        CardBorder.MouseLeave += (_, _) => AnimateGlassHover(0.0);
         CardBorder.LostMouseCapture += OnCardMoveLostCapture;
 
         // 修复 3：焦点离开卡片（切应用、点其他卡片、弹出菜单）时提交内联重命名，
@@ -211,6 +216,9 @@ public partial class BigFolderCard : UserControl
         CardBorder.Background = palette.Background;
         CardStroke.BorderBrush = palette.Border;
 
+        // v1.14.0：液态玻璃层。没有任何玻璃画刷时退回旧底色（向后兼容/降级）。
+        ApplyGlass(palette);
+
         // 名字编辑框只在重命名瞬间出现，随菜单/系统明暗走；显式取值避免旧资源引用。
         NameEditor.Background = (Brush)Application.Current.Resources["MenuBackgroundBrush"];
         NameEditor.Foreground = (Brush)Application.Current.Resources["TextPrimaryBrush"];
@@ -219,6 +227,97 @@ public partial class BigFolderCard : UserControl
         Rebuild();
         UpdateSelectionVisual();
         InvalidateVisual();
+    }
+
+    // ---------------------------------------------------------------------
+    // v1.14.0：液态毛玻璃（配方参考 wisland 的 glass.py / theme.py / island.py）
+    // ---------------------------------------------------------------------
+
+    /// <summary>
+    /// 把调色板里的玻璃画刷应用到玻璃层。没有玻璃配方（GlassTint=null）时
+    /// 折叠玻璃层并恢复旧的不透明底色——降级路径与改造前完全一致。
+    /// </summary>
+    private void ApplyGlass(CardPalette palette)
+    {
+        if (palette.GlassTint is null)
+        {
+            Glass.Visibility = Visibility.Collapsed;
+            CardBorder.Background = palette.Background;
+            return;
+        }
+
+        Glass.Visibility = Visibility.Visible;
+        // 底色完全交给玻璃层：Border 自己再铺一层半透明底，两层叠加会把
+        // 模糊纹理会成一片灰，也看不见背后的壁纸。
+        CardBorder.Background = Brushes.Transparent;
+        Glass.SetBrushes(
+            palette.GlassTint,
+            palette.GlassSheen,
+            palette.GlassRim,
+            palette.GlassOutline,
+            palette.GlassHover);
+        RefreshGlassBackdrop();
+    }
+
+    /// <summary>
+    /// 刷新玻璃的模糊底：取全屏共享的壁纸瓦片（约 1/8 缩略 + 两次模糊），
+    /// 按卡片在屏幕上的位置裁出自己那一块。
+    ///
+    /// 与 wisland 的 Backdrop.brush_for 同一思路：位图只有一张，卡片只改
+    /// ImageBrush 的 Viewbox，因此拖动/多卡片都不会触发重新截图或重新模糊。
+    /// 卡片位置、分辨率、壁纸变化后调用。
+    /// </summary>
+    public void RefreshGlassBackdrop()
+    {
+        if (_folder is null || Glass.Visibility != Visibility.Visible) return;
+
+        if (GlassBackdropService.Get() is not { } tile)
+        {
+            // 纯色桌面 / 壁纸读取失败：只留色调层，玻璃仍然成立。
+            Glass.Backdrop = null;
+            return;
+        }
+
+        var screen = tile.Screen;
+        double x = _folder.X + CardMetrics.WindowMargin;
+        double y = _folder.Y + CardMetrics.WindowMargin;
+        double w = _metrics.CardWidth;
+        double h = _metrics.CardHeight;
+
+        // 副屏卡片不做跨屏映射：取错区域比不取更糟，直接退回色调层。
+        if (!screen.Contains(new Point(x + w / 2, y + h / 2)))
+        {
+            Glass.Backdrop = null;
+            return;
+        }
+
+        Glass.Backdrop = tile.Image;
+        Glass.BackdropSource = new Rect(
+            Math.Clamp((x - screen.X) / screen.Width, 0, 1),
+            Math.Clamp((y - screen.Y) / screen.Height, 0, 1),
+            Math.Clamp(w / screen.Width, 0, 1),
+            Math.Clamp(h / screen.Height, 0, 1));
+    }
+
+    /// <summary>悬停提亮：120ms 缓出，鼠标划过时不会闪。</summary>
+    private void AnimateGlassHover(double target)
+    {
+        var animation = new DoubleAnimation(target, TimeSpan.FromMilliseconds(120))
+        {
+            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
+        };
+        Glass.BeginAnimation(GlassSurface.HoverProperty, animation);
+    }
+
+    /// <summary>
+    /// 按下反馈：只提亮，不缩放。卡片同时承担拖动、拉伸与单击启动，
+    /// 任何缩放都会让命中点漂移——wisland 的“压扁”只适合纯展示的胶囊。
+    /// </summary>
+    private void SetGlassPress(bool pressed)
+    {
+        var animation = new DoubleAnimation(pressed ? 1.0 : 0.0,
+            TimeSpan.FromMilliseconds(pressed ? 90 : 160));
+        Glass.BeginAnimation(GlassSurface.PressProperty, animation);
     }
 
     /// <summary>
@@ -273,9 +372,19 @@ public partial class BigFolderCard : UserControl
     public event Action<BigFolderModel>? DeleteRequested;
 
     /// <summary>
-    /// 图标被拖出卡片并在卡片外松手（“取出”）。App 会把保管库里的文件移回桌面并移除条目。
+    /// 图标被拖出卡片并在卡片外松手（v1.14.1：带屏幕坐标）。
+    /// App 先看落点是不是另一个大文件夹卡片：是则移动条目，否则才“取出到桌面”。
     /// </summary>
-    public event Action<BigFolderModel, IconReference>? ItemDraggedOut;
+    public event Action<BigFolderModel, IconReference, Point>? ItemDraggedOut;
+
+    /// <summary>
+    /// v1.14.1：拖动过程中指针的屏幕坐标（卡片外也在内）。
+    /// App 用它高亮“当前悬停的大文件夹”，让用户知道松手会移动到哪里。
+    /// </summary>
+    public event Action<BigFolderModel, IconReference, Point>? ItemDragMoved;
+
+    /// <summary>v1.14.1：拖动被取消（Esc/捕获丢失）；App 要把跨卡片高亮清掉。</summary>
+    public event Action<BigFolderModel>? ItemDragCanceled;
 
     /// <summary>N1：释放拖动后提交最终位置，由 App 统一钳制并保存。</summary>
     public event Action<BigFolderModel, double, double>? MoveCommitted;
@@ -396,6 +505,8 @@ public partial class BigFolderCard : UserControl
         CardBorder.Width = _metrics.CardWidth;
         CardBorder.Height = _metrics.CardHeight;
         CardBorder.CornerRadius = new CornerRadius(_metrics.CornerRadius);
+        // 玻璃层的圆角必须与卡片完全一致，否则高光边会“错开一圈”。
+        Glass.Radius = _metrics.CornerRadius;
         // 描边层与卡片同尺寸同圆角：它只负责那 1px 的边，不参与卡片内部布局。
         CardStroke.Width = _metrics.CardWidth;
         CardStroke.Height = _metrics.CardHeight;
@@ -415,6 +526,38 @@ public partial class BigFolderCard : UserControl
         NameEditor.FontFamily = family;
         NameEditor.FontSize = nameDips;
         NameEditor.MaxWidth = Math.Max(120, _metrics.CardWidth - 20);
+
+        ApplyCornerGripOffsets(_metrics.CornerRadius);
+    }
+
+    /// <summary>
+    /// v1.14.1：把四个角的热区内推到可见圆角上。
+    ///
+    /// 卡片是 WS_EX_LAYERED 的分层窗口：**alpha=0 的像素对鼠标是穿透的**。
+    /// 圆角调到 60 px 时，“距角 0–16 px”的方形区域整个落在圆角之外（完全透明），
+    /// 于是角上的缩放热区根本收不到鼠标——用户反馈“圆角大了就拖不动行列”。
+    /// 圆角 r 的 45° 弧点在距角 0.293r 处，把 16×16 热区的中心放到那里，
+    /// 热区就整体压在可见像素上（r=60 时内推约 9.6 px），圆角多大都能拖。
+    /// </summary>
+    private void ApplyCornerGripOffsets(double radius)
+    {
+        const double gripSize = 16;
+        double inset = CardMetrics.CornerGripInset(radius, gripSize);
+        foreach (var grip in ResizeGrips.Children.OfType<Border>())
+        {
+            var tag = grip.Tag as string;
+            // 只处理四个角；上/下/左/右四条边保持贴边。
+            if (tag is not ("TopLeft" or "TopRight" or "BottomLeft" or "BottomRight")) continue;
+
+            bool left = tag.Contains("Left");
+            bool top = tag.Contains("Top");
+
+            grip.Margin = new Thickness(
+                left ? inset : 0,
+                top ? inset : 0,
+                left ? 0 : inset,
+                top ? 0 : inset);
+        }
     }
 
     /// <summary>
@@ -607,13 +750,25 @@ public partial class BigFolderCard : UserControl
             ? 0
             : Math.Max(0, _folder.Items.Count - (cell.CellIndex + indices.Count));
 
+        // v1.14.1：小图标尺寸、外框尺寸、列宽三者由同一个函数给出。
+        // 旧式把 Grid 声明成 n×pitch（2×2 时 59），却放在 56 宽的外框里，
+        // 内容比外框宽 3 px，被外框按边界裁掉右侧/底部约 2 px——
+        // 这就是“缩略图仍有裁切”：左、上完好，右、下被切平。
+        double gap = CardMetrics.ThumbnailGap;
+        var tile = GridLayoutCalculator.ThumbnailLayout(
+            metrics.IconSize, shape.Rows, shape.Columns, gap, indices.Count);
+        double mini = tile.Icon;
+        double totalWidth = tile.Width > 0 ? tile.Width : metrics.IconSize;
+        double totalHeight = tile.Height > 0 ? tile.Height : metrics.IconSize;
+
         var border = new Border
         {
             Tag = "ThumbnailGroup",
-            // v1.13.0：外框与一个大图标格同尺寸，同一行里的“第三个格子”不再比图标大一圈/小一圈。
-            Width = metrics.IconSize,
-            Height = metrics.IconSize,
-            Margin = new Thickness(metrics.Gap / 2),
+            // 外框 = 内容尺寸（2×2 仍是 2×26.5+3 = 56，与大图标脚位一致），
+            // 盒内零溢出，任何祖先裁剪都裁不到小图标。
+            Width = totalWidth,
+            Height = totalHeight,
+            Margin = new Thickness(0),
             // v1.13.2：**不再画框**。v1.13.0 只是把外框缩到一个图标格大小，
             // 但「1px 边框 + 半透明底 + 中间一两个小图标」在屏幕上仍是一个空占位框，
             // 跟旁边两个铺满的图标完全不是一回事（用户截图里第三个格子就是它）。
@@ -635,31 +790,27 @@ public partial class BigFolderCard : UserControl
             return border;
         }
 
-        double gap = CardMetrics.ThumbnailGap;
-        // v1.13.2：单条目放大到 0.62 格；v1.13.4：形状可能是 1×1 / 1×2 / 2×2，
-        // 小图标尺寸按行列数均分脚位（计算收口在 GridLayoutCalculator.ThumbnailIconSize，
-        // 自测可直接断言；2×26.5 + 3 = 56 的 1–4 条结果与旧版完全一致）。
-        double mini = GridLayoutCalculator.ThumbnailIconSize(
-            metrics.IconSize, shape.Rows, shape.Columns, gap, indices.Count);
-        double pitch = mini + gap;
         var grid = new Grid
         {
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            // v1.13.5 修「圆角图标被裁成直角」：旧式写成 Columns*pitch − gap（2×2 时 56），
-            // 但列定义每列是 pitch，两列总需求 59 —— 声明尺寸比内容窄 3px，
-            // 末列/末行的小图标溢出声明框被硬裁，右侧圆角切平成直边、图标内容缺失，
-            // 而且整个图标群向左偏 1.5px（左端 margin 在框内、右端被裁）。
-            // 现在声明尺寸 = 列/行定义总和（n*pitch），盒内没有任何溢出；
-            // 图标群的实际可见宽度仍是 n*mini + (n−1)*gap = 一个大图标脚位
-            //（两端的 margin 各半溢出透明 Border，不参与视觉），2×26.5+3 = 56 的对齐不变。
-            Width = shape.Columns * pitch,
-            Height = shape.Rows * pitch
+            // v1.14.1：声明尺寸 = 列/行定义之和，且**等于外框尺寸**。
+            // 旧实现每列都是 pitch（图标+缝隙），n 列比可见内容多出一个末端缝隙，
+            // 多出来的 3 px 必然溢出某个盒子并被裁掉。
+            // 现在缝隙算在“前一列”里（最后一列只有图标），总和恰好是可见内容宽度。
+            Width = totalWidth,
+            Height = totalHeight
         };
         for (int c = 0; c < shape.Columns; c++)
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(pitch) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition
+            {
+                Width = new GridLength(c == shape.Columns - 1 ? mini : mini + gap)
+            });
         for (int r = 0; r < shape.Rows; r++)
-            grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(pitch) });
+            grid.RowDefinitions.Add(new RowDefinition
+            {
+                Height = new GridLength(r == shape.Rows - 1 ? mini : mini + gap)
+            });
 
         // v1.13.0：只为**真实存在的条目**创建视觉。
         // 旧实现固定建 4 个 IconVisual，缺图标时它会画出 ◻ 兜底符号，
@@ -678,8 +829,10 @@ public partial class BigFolderCard : UserControl
             var visual = new IconVisual(mini);
             visual.SetMask(_mask);
             visual.SetIcon(item.Icon);
-            // 缝隙用外边距实现：格宽 = 图标 + 缝隙，图标始终居中。
-            visual.Margin = new Thickness(gap / 2);
+            // 缝隙已经算在前一列的列宽里，这里不再加外边距——
+            // 加了就会把图标挤小（mini − gap），右下角那一格也就对不齐了。
+            visual.HorizontalAlignment = HorizontalAlignment.Left;
+            visual.VerticalAlignment = VerticalAlignment.Top;
             Grid.SetRow(visual, i / shape.Columns);
             Grid.SetColumn(visual, i % shape.Columns);
             grid.Children.Add(visual);
@@ -713,17 +866,25 @@ public partial class BigFolderCard : UserControl
         => ItemContextMenuRequested?.Invoke(_folder!, item, screenPoint);
 
     /// <summary>图标在卡片外松手：交给 App 执行“取出”。锁定状态下 IconTile 不会发起拖出。</summary>
-    private void OnTileTakeOut(IconReference item)
-        => ItemDraggedOut?.Invoke(_folder!, item);
+    private void OnTileTakeOut(IconReference item, Point screenPoint)
+        => ItemDraggedOut?.Invoke(_folder!, item, screenPoint);
 
     // ---------------------------------------------------------------------
     // v1.6.0 需求 2：卡片内拖动图标排序。
     // 语义边界：落点在卡片窗口内 → 重排；落在卡片窗口外 → 仍是“取出大文件夹”（旧行为不变）。
     // ---------------------------------------------------------------------
 
-    private void OnTileDragMoved(IconReference item, Point screenPoint) => UpdateDropIndicator(screenPoint);
+    private void OnTileDragMoved(IconReference item, Point screenPoint)
+    {
+        UpdateDropIndicator(screenPoint);
+        ItemDragMoved?.Invoke(_folder!, item, screenPoint);
+    }
 
-    private void OnTileDragCanceled(IconReference item) => HideDropIndicator();
+    private void OnTileDragCanceled(IconReference item)
+    {
+        HideDropIndicator();
+        ItemDragCanceled?.Invoke(_folder!);
+    }
 
     private void OnTileDragCompleted(IconReference item, Point screenPoint, bool insideWindow)
     {
@@ -1059,6 +1220,7 @@ public partial class BigFolderCard : UserControl
         _moveStartScreen = PointToScreen(e.GetPosition(this));
         _moveStartX = _folder.X;
         _moveStartY = _folder.Y;
+        SetGlassPress(true);
     }
 
     private void OnCardMoveMove(object sender, MouseEventArgs e)
@@ -1133,6 +1295,7 @@ public partial class BigFolderCard : UserControl
     {
         bool wasMoving = _moving;
         _movePressed = false;
+        SetGlassPress(false);
         _moving = false;
         _pressOnName = false;
         if (Mouse.Captured == CardBorder) CardBorder.ReleaseMouseCapture();

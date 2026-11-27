@@ -2,6 +2,7 @@
 // 说明：读取 Windows 明暗主题与系统强调色，并把「大文件夹主题」解析成一组卡片画刷。
 //       只读取注册表里的主题开关、强调色与当前壁纸文件，不读取、不上传任何文件内容。
 
+using System.ComponentModel;
 using System.IO;
 using System.Windows;
 using System.Windows.Media;
@@ -29,6 +30,11 @@ namespace DesktopBigFolder.Services;
 /// <param name="ThumbBackground">缩略格底色。</param>
 /// <param name="CornerRadiusScale">全局圆角缩放 0–1。</param>
 /// <param name="IsDark">解析后的明暗结果（自动壁纸取色时按壁纸亮度决定）。</param>
+/// <param name="GlassTint">v1.14.0 玻璃色调层；null = 不启用液态玻璃（退回旧底色）。</param>
+/// <param name="GlassSheen">纵向光泽（上亮 → 中透 → 下微亮）。</param>
+/// <param name="GlassRim">内侧高光边（上亮下暗的纵向渐变）。</param>
+/// <param name="GlassOutline">外侧极淡暗线。</param>
+/// <param name="GlassHover">悬停/按下时叠加的薄光。</param>
 public sealed record CardPalette(
     Brush Background,
     Brush Border,
@@ -37,7 +43,12 @@ public sealed record CardPalette(
     Brush TileHover,
     Brush ThumbBackground,
     double CornerRadiusScale = 1,
-    bool IsDark = false);
+    bool IsDark = false,
+    Brush? GlassTint = null,
+    Brush? GlassSheen = null,
+    Brush? GlassRim = null,
+    Brush? GlassOutline = null,
+    Brush? GlassHover = null);
 
 /// <summary>
 /// 读取 Windows 明暗主题与系统强调色，并写入 WPF 动态资源。
@@ -64,6 +75,13 @@ internal sealed class ThemeService : IDisposable
 
     /// <summary>当前大文件夹底色主题。</summary>
     public CardTheme CardTheme { get; private set; } = CardTheme.Light;
+
+    /// <summary>
+    /// v1.14.1：调色板已重建（系统明暗/强调色变化、圆角变化都会走到这里）。
+    /// 卡片在独立 HwndSource 中收不到 Application.Resources 的广播，
+    /// App 订阅它把新调色板逐张下发。
+    /// </summary>
+    public event Action? PaletteChanged;
 
     /// <summary>
     /// 全局圆角缩放系数（0–1）。1 = 标准圆角 60 DIP，0 = 直角。
@@ -142,14 +160,18 @@ internal sealed class ThemeService : IDisposable
         Color textPrimary = IsDark ? Color.FromRgb(0xF4, 0xF6, 0xFA) : Color.FromRgb(0x1B, 0x1D, 0x22);
         Color textSecondary = IsDark ? Color.FromRgb(0xB7, 0xBD, 0xC8) : Color.FromRgb(0x4B, 0x51, 0x5D);
         Color menuBackground = IsDark ? Color.FromArgb(0xF8, 0x20, 0x23, 0x28) : Color.FromArgb(0xF8, 0xFB, 0xFC, 0xFE);
-        Color menuBorder = IsDark ? Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x30, 0x00, 0x00, 0x00);
 
         resources["TextPrimaryBrush"] = Freeze(new SolidColorBrush(textPrimary));
         resources["TextSecondaryBrush"] = Freeze(new SolidColorBrush(textSecondary));
         resources["AccentBrush"] = Freeze(new SolidColorBrush(AccentColor));
         resources["AccentSoftBrush"] = Freeze(new SolidColorBrush(Color.FromArgb(0x38, AccentColor.R, AccentColor.G, AccentColor.B)));
         resources["MenuBackgroundBrush"] = Freeze(new SolidColorBrush(menuBackground));
-        resources["MenuBorderBrush"] = Freeze(new SolidColorBrush(menuBorder));
+        // v1.14.0：菜单边也改成“上亮下暗”的玻璃边，与卡片 rim 同一套语言；
+        // 纯色描边在深色壁纸上会显得像一条硬线。
+        resources["MenuBorderBrush"] = Freeze(new LinearGradientBrush(
+            IsDark ? Color.FromArgb(0x52, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x3C, 0x00, 0x00, 0x00),
+            IsDark ? Color.FromArgb(0x12, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x0A, 0x00, 0x00, 0x00),
+            90));
         resources["SelectionBrush"] = Freeze(new SolidColorBrush(
             Color.FromArgb(0x40, AccentColor.R, AccentColor.G, AccentColor.B)));
         resources["ResizeHintBackgroundBrush"] = Freeze(new SolidColorBrush(
@@ -182,6 +204,10 @@ internal sealed class ThemeService : IDisposable
             try
             {
                 SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+                // v1.14.1：Windows 10/11 改“主题色”只广播 WM_SETTINGCHANGE，
+                // UserPreferenceChanged 不一定触发；SystemParameters 的 WindowGlassColor
+                // 会同步刷新，这条通道能把强调色变化接住。
+                SystemParameters.StaticPropertyChanged += OnSystemParametersChanged;
                 _subscribed = true;
             }
             catch (Exception ex)
@@ -208,6 +234,9 @@ internal sealed class ThemeService : IDisposable
 
         bool dark;
         Color? tint = null;
+        // v1.14.1：跟随系统 = 系统明暗 **+ 系统主题色（强调色）**。
+        // 旧实现只读了明暗，卡片永远是中性灰白/深灰，用户看到的就是“跟随系统没生效”。
+        bool accentTint = false;
         switch (CardTheme)
         {
             case CardTheme.Dark:
@@ -215,6 +244,11 @@ internal sealed class ThemeService : IDisposable
                 break;
             case CardTheme.System:
                 dark = ReadIsDark();
+                // 强调色随系统主题走；单独再读一次，保证 SetCardTheme 之后
+                // 不必等 Apply() 也能拿到正确的主题色。
+                AccentColor = ReadAccentColor();
+                tint = AccentColor;
+                accentTint = true;
                 break;
             case CardTheme.Wallpaper:
                 tint = EnsureWallpaperColor();
@@ -236,6 +270,12 @@ internal sealed class ThemeService : IDisposable
             // 壁纸取色：把平均色混向白/黑，保留色相但压住饱和度，
             // 否则鲜艳壁纸会把卡片染成一块荧光色。
             Color baseColor = Blend(wallpaper, dark ? Colors.Black : Colors.White, dark ? 0.72 : 0.80);
+            if (accentTint)
+            {
+                // 强调色比壁纸平均色鲜艳得多（常见 #0078D4 一类纯色），再压一层，
+                // 让它只作为“冷/暖倾向”透出来，不至于把白卡染成蓝卡。
+                baseColor = Blend(baseColor, dark ? Colors.Black : Colors.White, 0.34);
+            }
             cardTop = WithAlpha(baseColor, 0xE2);
             cardBottom = WithAlpha(Blend(baseColor, dark ? Colors.Black : Colors.White, 0.12), 0xD2);
         }
@@ -260,6 +300,11 @@ internal sealed class ThemeService : IDisposable
             Color.FromArgb(0xF0, AccentColor.R, AccentColor.G, AccentColor.B)));
 
         // 卡片调色板：与上面写入的资源同源，供 App 显式下发给已存在的卡片。
+        // v1.14.0：同时生成一套“液态玻璃”画刷（配方参考 wisland 的 theme.py / island.py）：
+        //   深色 tint(28,28,34,132) / rim 白 60→14 / outline 黑 70；
+        //   浅色 tint(238,240,245,180) / rim 白 200→60 / outline 黑 40；
+        //   自动壁纸取色时 tint 用壁纸平均色（保留色相），让玻璃与桌面同调。
+        var glass = BuildGlass(tint, dark, accentTint);
         Palette = new CardPalette(
             (Brush)resources["CardBackgroundBrush"],
             (Brush)resources["CardBorderBrush"],
@@ -268,7 +313,75 @@ internal sealed class ThemeService : IDisposable
             (Brush)resources["TileHoverBrush"],
             (Brush)resources["ThumbBackgroundBrush"],
             CornerRadiusScale,
-            dark);
+            dark,
+            glass.Tint,
+            glass.Sheen,
+            glass.Rim,
+            glass.Outline,
+            glass.Hover);
+
+        PaletteChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// 生成液态玻璃的四层画刷（v1.14.0）。
+    /// 数值取自 wisland 的深/浅色色板，并按“卡片背后一定有壁纸模糊”做了微调：
+    /// tint 的 alpha 比 wisland 略低一点，让模糊纹理能透出来。
+    /// </summary>
+    private static (Brush Tint, Brush Sheen, Brush Rim, Brush Outline, Brush Hover) BuildGlass(
+        Color? wallpaperTint, bool dark, bool accent = false)
+    {
+        Color tintColor;
+        if (dark)
+        {
+            // 深色：接近 wisland 的 (28,28,34,120)，略提亮到 132 保住图标对比度。
+            tintColor = Color.FromArgb(0x84, 0x1C, 0x1C, 0x22);
+        }
+        else
+        {
+            // 浅色：wisland 用 (238,240,245,205) 保证小字可读；这里 180 留一点透光。
+            tintColor = Color.FromArgb(0xB4, 0xEE, 0xF0, 0xF5);
+        }
+
+        if (wallpaperTint is { } average)
+        {
+            // 自动壁纸取色：把平均色混向黑/白压住饱和度，再作为玻璃色调——
+            // 卡片与壁纸同色相，模糊底透出来时不会“两层颜色打架”。
+            // 跟随系统时来源是强调色，比壁纸平均色纯净得多，要再压一层才不刺眼。
+            Color blended = Blend(average, dark ? Colors.Black : Colors.White,
+                accent ? (dark ? 0.88 : 0.92) : (dark ? 0.66 : 0.78));
+            tintColor = WithAlpha(blended, dark ? (byte)0x88 : (byte)0x9E);
+        }
+
+        var tint = Freeze(new SolidColorBrush(tintColor));
+
+        var sheen = new LinearGradientBrush
+        {
+            StartPoint = new Point(0, 0),
+            EndPoint = new Point(0, 1)
+        };
+        // 纵向光泽：顶部一层很薄的白，中央全透，底部回一点点（wisland 26/0/10）。
+        sheen.GradientStops.Add(new GradientStop(Color.FromArgb(dark ? (byte)0x12 : (byte)0x1E, 0xFF, 0xFF, 0xFF), 0));
+        sheen.GradientStops.Add(new GradientStop(Color.FromArgb(0x00, 0xFF, 0xFF, 0xFF), 0.52));
+        sheen.GradientStops.Add(new GradientStop(Color.FromArgb(dark ? (byte)0x08 : (byte)0x0C, 0xFF, 0xFF, 0xFF), 1));
+        sheen.Freeze();
+
+        // 高光边：上亮下暗。深色 60→14，浅色 200→60（wisland 的 rim1/rim2）。
+        var rim = new LinearGradientBrush(
+            Color.FromArgb(dark ? (byte)0x3C : (byte)0xC8, 0xFF, 0xFF, 0xFF),
+            Color.FromArgb(dark ? (byte)0x0E : (byte)0x3C, 0xFF, 0xFF, 0xFF), 90);
+        rim.Freeze();
+
+        // 外侧暗线：让玻璃与壁纸之间有“薄薄一片”的边界，而不是糊在一起。
+        var outline = Freeze(new SolidColorBrush(
+            Color.FromArgb(dark ? (byte)0x46 : (byte)0x28, 0x00, 0x00, 0x00)));
+
+        // 悬停薄光：深色提白、浅色压深一点（wisland 的 hover: 白 30 / 黑 14）。
+        var hover = Freeze(new SolidColorBrush(dark
+            ? Color.FromArgb(0x1E, 0xFF, 0xFF, 0xFF)
+            : Color.FromArgb(0x0E, 0x00, 0x00, 0x00)));
+
+        return (tint, sheen, rim, outline, hover);
     }
 
     // ---------------------------------------------------------------------
@@ -410,6 +523,22 @@ internal sealed class ThemeService : IDisposable
 
     private static Color ReadAccentColor()
     {
+        // v1.14.1：优先读 DWM\AccentColor——这才是“设置 → 个性化 → 颜色”里
+        // 用户选中的系统主题色（0xAABBGGRR，注意是 BGR 顺序）。
+        // 旧实现只读 ColorizationColor，它是主题色与透明效果混合后的值，
+        // 关闭“透明效果”时还会明显偏移。
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\DWM");
+            if (key?.GetValue("AccentColor") is int accentRaw)
+            {
+                uint v = unchecked((uint)accentRaw);
+                var accent = Color.FromRgb((byte)(v & 0xFF), (byte)((v >> 8) & 0xFF), (byte)((v >> 16) & 0xFF));
+                if (accent.R + accent.G + accent.B > 30) return accent;
+            }
+        }
+        catch { }
+
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\DWM");
@@ -443,6 +572,26 @@ internal sealed class ThemeService : IDisposable
             Apply();
             // 壁纸可能刚换过：自动取色主题要重新采样一次。
             if (CardTheme == CardTheme.Wallpaper) RefreshWallpaperColor();
+        }));
+    }
+
+    /// <summary>
+    /// v1.14.1：系统主题色变化（Windows 10/11 改强调色只发 WM_SETTINGCHANGE）。
+    /// 只关心玻璃色/玻璃画刷这两条属性，其它系统参数变化与主题无关。
+    /// </summary>
+    private void OnSystemParametersChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_disposed) return;
+        if (e.PropertyName is not (nameof(SystemParameters.WindowGlassColor) or nameof(SystemParameters.WindowGlassBrush)))
+            return;
+
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.HasShutdownStarted) return;
+        dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (_disposed) return;
+            Apply();
+            LogService.Info("系统主题色已变化，卡片配色已重新下发。");
         }));
     }
 
@@ -495,6 +644,7 @@ internal sealed class ThemeService : IDisposable
         if (_subscribed)
         {
             try { SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged; } catch { }
+            try { SystemParameters.StaticPropertyChanged -= OnSystemParametersChanged; } catch { }
             _subscribed = false;
         }
     }

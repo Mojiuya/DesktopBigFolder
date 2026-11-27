@@ -1149,6 +1149,105 @@ internal static class SelfTestRunner
             failures++;
         }
 
+        // ---- v14：液态玻璃配方（wisland 同款五层结构）----
+        try
+        {
+            var glassTheme = new ThemeService();
+            glassTheme.Apply();
+            glassTheme.SetCardTheme(CardTheme.Light);
+            var lightGlass = glassTheme.Palette;
+            glassTheme.SetCardTheme(CardTheme.Dark);
+            var darkGlass = glassTheme.Palette;
+
+            Check("v14 玻璃四层画刷齐全",
+                lightGlass.GlassTint is not null && lightGlass.GlassSheen is not null &&
+                lightGlass.GlassRim is not null && lightGlass.GlassOutline is not null &&
+                lightGlass.GlassHover is not null &&
+                darkGlass.GlassTint is not null && darkGlass.GlassRim is not null);
+            Check("v14 深浅主题的玻璃色调不同",
+                lightGlass.GlassTint is not null && darkGlass.GlassTint is not null &&
+                !ReferenceEquals(lightGlass.GlassTint, darkGlass.GlassTint));
+            Check("v14 高光边为上亮下暗的纵向渐变",
+                darkGlass.GlassRim is System.Windows.Media.LinearGradientBrush rim &&
+                rim.GradientStops.Count >= 2 &&
+                rim.GradientStops[0].Color.A > rim.GradientStops[rim.GradientStops.Count - 1].Color.A);
+
+            // 真正离屏渲染一次：中心必须有像素，圆角外的角落必须保持透明
+            //（后者能一次性抓出“裁切/溢出/圆角半径算错”这类视觉回归）。
+            var glassProbe = new DesktopBigFolder.Controls.GlassSurface
+            {
+                Width = 120,
+                Height = 120,
+                Radius = 28
+            };
+            glassProbe.SetBrushes(darkGlass.GlassTint, darkGlass.GlassSheen,
+                darkGlass.GlassRim, darkGlass.GlassOutline, darkGlass.GlassHover);
+            glassProbe.Measure(new System.Windows.Size(120, 120));
+            glassProbe.Arrange(new System.Windows.Rect(0, 0, 120, 120));
+            var glassBitmap = new System.Windows.Media.Imaging.RenderTargetBitmap(
+                120, 120, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+            glassBitmap.Render(glassProbe);
+            var center = new byte[4];
+            var corner = new byte[4];
+            glassBitmap.CopyPixels(new System.Windows.Int32Rect(60, 60, 1, 1), center, 4, 0);
+            glassBitmap.CopyPixels(new System.Windows.Int32Rect(1, 1, 1, 1), corner, 4, 0);
+            Check("v14 玻璃中心有像素、圆角外保持透明",
+                center[3] > 0 && corner[3] == 0, $"centerA={center[3]}, cornerA={corner[3]}");
+
+            glassTheme.SetCardTheme(CardTheme.Wallpaper);
+            glassTheme.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Check("v14 玻璃自测可运行", false, ex.GetType().Name);
+        }
+
+        // ---- v14.1：缩略区零溢出 / 大圆角手柄 / 跟随系统 ----
+        try
+        {
+            const double gap = CardMetrics.ThumbnailGap;
+            var t22 = GridLayoutCalculator.ThumbnailLayout(56, 2, 2, gap, 4);
+            var t12 = GridLayoutCalculator.ThumbnailLayout(56, 1, 2, gap, 2);
+            var t11 = GridLayoutCalculator.ThumbnailLayout(56, 1, 1, gap, 1);
+
+            Check("v14.1 缩略 2×2 外框等于内容（无溢出）",
+                Math.Abs(t22.Width - (2 * t22.Icon + gap)) < 0.01 &&
+                Math.Abs(t22.Height - (2 * t22.Icon + gap)) < 0.01 &&
+                Math.Abs(t22.Width - 56) < 0.01,
+                $"{t22.Icon:0.##}/{t22.Width:0.##}/{t22.Height:0.##}");
+
+            Check("v14.1 缩略 1×2 外框按形状给宽高",
+                Math.Abs(t12.Width - (2 * t12.Icon + gap)) < 0.01 &&
+                Math.Abs(t12.Height - t12.Icon) < 0.01,
+                $"{t12.Width:0.##}×{t12.Height:0.##}");
+
+            Check("v14.1 缩略 1×1 外框等于单图标",
+                Math.Abs(t11.Width - t11.Icon) < 0.01 && Math.Abs(t11.Height - t11.Icon) < 0.01,
+                $"{t11.Icon:0.##}");
+
+            // 大圆角：手柄沿 45° 内推后，手柄内角必须落在圆角圆内（否则落在透明区，点不到）。
+            double inset = CardMetrics.CornerGripInset(60);
+            double gripInner = inset + 16;              // 手柄朝卡片中心的那只角
+            double dx = 60 - gripInner;                 // 到圆心 (60,60) 的轴向距离
+            bool insideCorner = Math.Sqrt(dx * dx + dx * dx) <= 60;
+            Check("v14.1 圆角 60 时角手柄落在可见圆角内", inset > 0 && insideCorner,
+                $"inset={inset:0.##}, 内角距圆心={Math.Sqrt(dx * dx + dx * dx):0.#}");
+            Check("v14.1 小圆角不内推（保持贴角）", CardMetrics.CornerGripInset(16) == 0);
+
+            // 跟随系统：能解析出完整调色板（含强调色玻璃层），不抛异常。
+            using var sysTheme = new ThemeService();
+            sysTheme.SetCardTheme(CardTheme.System);
+            var sysPalette = sysTheme.Palette;
+            Check("v14.1 跟随系统生成完整调色板",
+                sysPalette.Background is not null && sysPalette.GlassTint is not null &&
+                sysPalette.GlassRim is not null,
+                $"accent=#{sysTheme.AccentColor.R:X2}{sysTheme.AccentColor.G:X2}{sysTheme.AccentColor.B:X2}");
+        }
+        catch (Exception ex)
+        {
+            Check("v14.1 视觉修正自测可运行", false, ex.GetType().Name);
+        }
+
         lines.Add(failures == 0 ? "SELFTEST_RESULT=PASS" : $"SELFTEST_RESULT=FAIL({failures})");
         var text = string.Join(Environment.NewLine, lines) + Environment.NewLine;
         var utf8Bom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true);

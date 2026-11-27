@@ -93,7 +93,9 @@ internal sealed class BigFolderWindow : IDisposable
         _card.FilesDropped += files => FilesDropped?.Invoke(this, files);
         _card.MoveCommitted += (f, x, y) => MoveCommitted?.Invoke(this, f, x, y);
         _card.DeleteRequested += f => DeleteRequested?.Invoke(this, f);
-        _card.ItemDraggedOut += (f, i) => ItemDraggedOut?.Invoke(this, f, i);
+        _card.ItemDraggedOut += (f, i, p) => ItemDraggedOut?.Invoke(this, f, i, p);
+        _card.ItemDragMoved += (f, i, p) => ItemDragMoved?.Invoke(this, f, i, p);
+        _card.ItemDragCanceled += f => ItemDragCanceled?.Invoke(this, f);
         // 拖动改行列时卡片实时给出新度量与预览位置：窗口要跟着改大小，实现"边拖边重排"。
         _card.LayoutPreviewed += OnCardLayoutPreviewed;
         _card.LayoutPreviewEnded += OnCardLayoutPreviewEnded;
@@ -145,6 +147,9 @@ internal sealed class BigFolderWindow : IDisposable
     /// <summary>托盘锁定开关；只改卡片行为，不重建窗口。</summary>
     public void SetLocked(bool locked) => _card.SetLocked(locked);
 
+    /// <summary>v1.14.1：跨卡片拖动时，高亮“松手会落入”的这张卡片。</summary>
+    public void SetDropTargetHighlight(bool on) => _card.SetDragHighlight(on);
+
     /// <summary>托盘图标名字开关；重建卡片内部网格。</summary>
     public void SetShowItemNames(bool visible) => _card.SetShowItemNames(visible);
 
@@ -190,8 +195,14 @@ internal sealed class BigFolderWindow : IDisposable
     /// <summary>功能 8：卡片内 Delete 键请求删除；由 App 统一确认并保存。</summary>
     public event Action<BigFolderWindow, BigFolderModel>? DeleteRequested;
 
-    /// <summary>功能 4：图标拖出后恢复桌面源项可见性。</summary>
-    public event Action<BigFolderWindow, BigFolderModel, IconReference>? ItemDraggedOut;
+    /// <summary>功能 4：图标拖出后恢复桌面源项可见性（v1.14.1 带上松手坐标，用于跨卡片移动）。</summary>
+    public event Action<BigFolderWindow, BigFolderModel, IconReference, Point>? ItemDraggedOut;
+
+    /// <summary>v1.14.1：拖动中的指针坐标；App 用它高亮“松手会落入”的大文件夹。</summary>
+    public event Action<BigFolderWindow, BigFolderModel, IconReference, Point>? ItemDragMoved;
+
+    /// <summary>v1.14.1：拖动取消（Esc/捕获丢失），App 清掉跨卡片高亮。</summary>
+    public event Action<BigFolderWindow, BigFolderModel>? ItemDragCanceled;
 
     /// <summary>
     /// 功能 2：卡片窗口永久置底。
@@ -371,6 +382,10 @@ internal sealed class BigFolderWindow : IDisposable
                 NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER |
                 (_visible ? NativeMethods.SWP_SHOWWINDOW : NativeMethods.SWP_HIDEWINDOW));
 
+            // v1.14.0：玻璃的模糊底按卡片在屏幕上的最终位置取块。
+            // 只改 ImageBrush 的 Viewbox，不重新解码/模糊壁纸，拖动时开销可忽略。
+            _card.RefreshGlassBackdrop();
+
             // v1.9.0：定位日志。卡片“看不见”“跑到屏幕外”时，这一行能直接给出结论
             // （逻辑坐标 / 物理坐标 / 实际尺寸 / 缩放），不必再靠猜。
             if (_boundsLogPending)
@@ -411,6 +426,9 @@ internal sealed class BigFolderWindow : IDisposable
     }
 
     public bool IsHandleAlive => !_disposed && !_source.IsDisposed && NativeMethods.IsWindow(_source.Handle);
+
+    /// <summary>v1.14.1：卡片当前是否显示（隐藏时不应命中“松手会落入”的判断）。</summary>
+    public bool IsShown => !_disposed && !_source.IsDisposed && _visible && NativeMethods.IsWindow(_source.Handle);
 
     public void Dispose()
     {
