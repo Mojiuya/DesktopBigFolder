@@ -97,7 +97,13 @@ if (-not $NoSelfTest) {
     $selftestLog = Join-Path $root 'selftest.log'
     if (Test-Path $selftestLog) { Remove-Item $selftestLog -Force }
 
-    $proc = Start-Process -FilePath $testExe -ArgumentList '--selftest' -WorkingDirectory $root -PassThru -Wait
+    $proc = Start-Process -FilePath $testExe -ArgumentList '--selftest' -WorkingDirectory $root -PassThru
+    # v1.14.1：-Wait 在本机偶发“进程已退出但脚本一直等”的情况（进程句柄被子进程/杀软占用）。
+    # 改成带超时的等待：正常 5 秒内结束，180 秒仍未退出就判定失败并结束进程。
+    if (-not $proc.WaitForExit(180000)) {
+        try { $proc.Kill() } catch { }
+        throw '自测进程 180 秒未退出，已强制结束。'
+    }
     $env:DESKTOPBIGFOLDER_DATA_DIR = $oldData
 
     $dataLog = Join-Path $testData 'selftest.log'

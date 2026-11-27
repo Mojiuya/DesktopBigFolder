@@ -764,10 +764,10 @@ public partial class BigFolderCard : UserControl
         var border = new Border
         {
             Tag = "ThumbnailGroup",
-            // 外框 = 内容尺寸（2×2 仍是 2×26.5+3 = 56，与大图标脚位一致），
-            // 盒内零溢出，任何祖先裁剪都裁不到小图标。
-            Width = totalWidth,
-            Height = totalHeight,
+            // 外框 = 内容尺寸 + 1px 余量（2×2 仍是 2×26.5+3 = 56，与大图标脚位一致），
+            // 盒内零溢出；额外 1px 是给抗锯齿留的边，避免圆角边缘正好压在盒边界上被裁掉半像素。
+            Width = totalWidth + 2,
+            Height = totalHeight + 2,
             Margin = new Thickness(0),
             // v1.13.2：**不再画框**。v1.13.0 只是把外框缩到一个图标格大小，
             // 但「1px 边框 + 半透明底 + 中间一两个小图标」在屏幕上仍是一个空占位框，
