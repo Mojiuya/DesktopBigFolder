@@ -1248,6 +1248,84 @@ internal static class SelfTestRunner
             Check("v14.1 视觉修正自测可运行", false, ex.GetType().Name);
         }
 
+        // ---- v15：InPlace（桌面真实文件夹）语义 ----
+        try
+        {
+            var sandbox = Path.Combine(Path.GetTempPath(), "dbf-inplace-" + Guid.NewGuid().ToString("N"));
+            var vaultRoot = Path.Combine(sandbox, "vault");
+            var desktopDir = Path.Combine(sandbox, "desk");
+            var backendDir = Path.Combine(desktopDir, "卡");
+            Directory.CreateDirectory(vaultRoot);
+            Directory.CreateDirectory(backendDir);
+
+            var inVaultPath = Path.Combine(vaultRoot, "a.lnk");
+            File.WriteAllText(inVaultPath, "vault");
+            var inBackendPath = Path.Combine(backendDir, "b.lnk");
+            File.WriteAllText(inBackendPath, "backend");
+
+            var vaultItem = new IconReference
+            {
+                DisplayName = "a", SourcePath = inVaultPath, VaultRelativePath = inVaultPath,
+                Storage = ItemStorage.Vault
+            };
+            var inPlaceItem = new IconReference
+            {
+                DisplayName = "b", SourcePath = inBackendPath, VaultRelativePath = inBackendPath,
+                Storage = ItemStorage.Vault
+            };
+
+            var probe = new VaultService(vaultRoot, requireDesktop: false);
+            Check("v15 保管库内路径不算 InPlace", !probe.IsInPlace(vaultItem));
+            Check("v15 桌面文件夹内路径算 InPlace", probe.IsInPlace(inPlaceItem));
+
+            // 退出还原必须跳过 InPlace：文件应原地不动。
+            var exitFolder = new BigFolderModel { Name = "卡", BackendDirectory = backendDir };
+            exitFolder.Items.Add(inPlaceItem);
+            probe.RestoreAll(new[] { exitFolder }, keepStorage: true, skipInPlace: true);
+            Check("v15 退出时 InPlace 文件不搬动", File.Exists(inBackendPath));
+
+            // 新拖入的桌面项：同卷 rename 进后端目录，绝对路径即 InPlace 标记。
+            var dropping = Path.Combine(desktopDir, "c.lnk");
+            File.WriteAllText(dropping, "drop");
+            var droppingItem = new IconReference { DisplayName = "c", SourcePath = dropping, Storage = ItemStorage.Reference };
+            var dropFolder = new BigFolderModel { Name = "卡", BackendDirectory = backendDir };
+            bool stored = probe.TryStoreInPlace(dropFolder, droppingItem, out var storeError);
+            Check("v15 拖入项搬进桌面文件夹", stored && !File.Exists(dropping) &&
+                File.Exists(Path.Combine(backendDir, "c.lnk")), storeError);
+            Check("v15 搬入后按 InPlace 识别", probe.IsInPlace(droppingItem));
+
+            // 迁移函数：把保管库里的项搬进卡片目录，并写 journal / 记住后端目录。
+            var migrateSandbox = Path.Combine(Path.GetTempPath(), "dbf-mig-" + Guid.NewGuid().ToString("N"));
+            var migrateVault = Path.Combine(migrateSandbox, "vault");
+            Directory.CreateDirectory(migrateVault);
+            var migrateSource = Path.Combine(migrateVault, "z.lnk");
+            File.WriteAllText(migrateSource, "z");
+            var migrateFolder = new BigFolderModel { Name = "卡" };
+            migrateFolder.Items.Add(new IconReference
+            {
+                DisplayName = "z", SourcePath = migrateSource, VaultRelativePath = migrateSource,
+                Storage = ItemStorage.Vault
+            });
+            var migrateTarget = Path.Combine(migrateSandbox, "desk", "卡");
+            var migrateProbe = new VaultService(migrateVault, requireDesktop: false);
+            var migrateJournal = new List<string>();
+            int migrated = migrateProbe.MigrateFolderInPlace(migrateFolder, migrateTarget, migrateJournal, out var migrateError);
+            Check("v15 迁移搬入 1 项并记录 journal",
+                migrated == 1 && migrateJournal.Count == 1 &&
+                File.Exists(Path.Combine(migrateTarget, "z.lnk")) && !File.Exists(migrateSource),
+                $"moved={migrated} err={migrateError}");
+            Check("v15 迁移后路径为绝对路径且记住后端目录",
+                Path.IsPathRooted(migrateFolder.Items[0].VaultRelativePath) &&
+                string.Equals(migrateFolder.BackendDirectory, migrateTarget, StringComparison.OrdinalIgnoreCase));
+            try { Directory.Delete(migrateSandbox, recursive: true); } catch { }
+
+            try { Directory.Delete(sandbox, recursive: true); } catch { }
+        }
+        catch (Exception ex)
+        {
+            Check("v15 InPlace 自测可运行", false, ex.GetType().Name);
+        }
+
         lines.Add(failures == 0 ? "SELFTEST_RESULT=PASS" : $"SELFTEST_RESULT=FAIL({failures})");
         var text = string.Join(Environment.NewLine, lines) + Environment.NewLine;
         var utf8Bom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true);

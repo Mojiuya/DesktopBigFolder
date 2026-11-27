@@ -137,6 +137,58 @@ public partial class App : Application
                 return;
             }
 
+            // v1.15.0：把一张卡片从「保管库」迁到「桌面真实文件夹」（InPlace）。
+            // 用法：--migrate-inplace=卡片名或 Id。一次性执行后退出，不做任何 UI 操作。
+            // 迁移只做同卷 rename（0 字节），并逐条写 journal 以便回滚。
+            var migrateArg = _startupArgs.FirstOrDefault(a =>
+                a.StartsWith("--migrate-inplace=", StringComparison.OrdinalIgnoreCase));
+            if (migrateArg is not null)
+            {
+                int code = 0;
+                try
+                {
+                    int remaining = ProcessShutdown.WaitForOthers(TimeSpan.FromSeconds(6));
+                    if (remaining > 0)
+                        LogService.Warn($"--migrate-inplace：仍有 {remaining} 个实例未能结束，迁移可能不完整。");
+
+                    var key = migrateArg["--migrate-inplace=".Length..].Trim('"');
+                    var cfgService = new ConfigService();
+                    var cfg = cfgService.Load();
+                    var folder = cfg.Folders.FirstOrDefault(f =>
+                        string.Equals(f.Id, key, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(f.Name, key, StringComparison.Ordinal));
+                    if (folder is null)
+                    {
+                        LogService.Warn($"--migrate-inplace：找不到卡片“{key}”。");
+                        code = 2;
+                    }
+                    else
+                    {
+                        var target = Path.Combine(VaultService.DesktopDirectory,
+                            AppPaths.SanitizeFolderName(folder.Name));
+                        var vault = new VaultService();
+                        var journal = new List<string>();
+                        int moved = vault.MigrateFolderInPlace(folder, target, journal, out var migrateError);
+                        SetDirectoryHidden(target, true);
+                        cfgService.Save(cfg);
+                        try
+                        {
+                            File.WriteAllLines(Path.Combine(AppPaths.Root, "migrate-journal.log"), journal);
+                        }
+                        catch { }
+                        LogService.Info($"--migrate-inplace：{folder.Name} 搬入 {moved} 项 → {target}" +
+                                        $"（失败原因：{(string.IsNullOrEmpty(migrateError) ? "无" : migrateError)}）。");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LogService.Error("--migrate-inplace 迁移失败。", ex);
+                    code = 1;
+                }
+                Shutdown(code);
+                return;
+            }
+
             if (_startupArgs.Contains("--selftest", StringComparer.OrdinalIgnoreCase))
             {
                 var code = SelfTestRunner.Run(Path.Combine(AppPaths.Root, "selftest.log"));
@@ -329,6 +381,13 @@ public partial class App : Application
         _executablePath = ShellIntegrationService.CurrentExecutablePath;
         _configService = new ConfigService();
         _config = _configService.Load();
+        // v1.15.0：InPlace 卡片的桌面目录必须保持隐藏——用户可能在资源管理器里
+        // 手动取消过隐藏，启动时补一次，保证桌面只显示卡片本身。
+        foreach (var folder in _config.Folders)
+        {
+            if (!string.IsNullOrWhiteSpace(folder.BackendDirectory))
+                SetDirectoryHidden(folder.BackendDirectory, true);
+        }
         RestoreRelativePositions();
         // v1.6.0 需求 3：旧配置里可能存在互相重叠的卡片（历史版本允许自由摆放），
         // 启动时先按“先出现者优先”把它们推开，保证“卡片互斥”从第一帧就成立。
@@ -871,6 +930,25 @@ public partial class App : Application
     private void StoreItem(BigFolderModel folder, IconReference item)
     {
         if (_vault is null) return;
+
+        // v1.15.0：卡片配了 InPlace 目录（桌面上的真实文件夹）→ 直接搬进去，
+        // 不再经过保管库。同卷 rename，0 字节；跨卷会被拒绝并退化为引用。
+        if (!string.IsNullOrWhiteSpace(folder.BackendDirectory))
+        {
+            if (_vault.TryStoreInPlace(folder, item, out var inPlaceError))
+                return;
+            if (!DesktopIconService.IsOnDesktop(item.SourcePath))
+            {
+                item.Storage = ItemStorage.Reference;
+                LogService.Info($"非桌面条目保持纯引用：{item.SourcePath}");
+                return;
+            }
+            item.Storage = ItemStorage.Reference;
+            LogService.Warn($"无法搬入桌面文件夹（{inPlaceError}），退化为隐藏属性：{item.SourcePath}");
+            if (!TryHideFallback(item))
+                LogService.Warn($"该条目在本机无法隐藏，桌面仍会显示：{item.SourcePath}");
+            return;
+        }
 
         if (_vault.TryStore(folder, item, out var error))
             return;
@@ -1423,6 +1501,51 @@ public partial class App : Application
         menu.IsOpen = true;
     }
 
+    /// <summary>
+    /// v1.15.0：隐藏/取消隐藏卡片的后端目录。
+    /// InPlace 模型下桌面上只藏这**一个**图标，而不是逐个隐藏 N 个条目。
+    /// </summary>
+    private static void SetDirectoryHidden(string directory, bool hidden)
+    {
+        try
+        {
+            var info = new DirectoryInfo(directory);
+            if (!info.Exists) return;
+            info.Attributes = hidden
+                ? info.Attributes | FileAttributes.Hidden
+                : info.Attributes & ~FileAttributes.Hidden;
+        }
+        catch (Exception ex)
+        {
+            LogService.Warn($"设置卡片目录隐藏属性失败：{directory}；{ex.GetType().Name}");
+        }
+    }
+
+    /// <summary>
+    /// 删除卡片后收尾：取消隐藏，目录为空才删除；非空（有外部文件）就保留并告警。
+    /// 绝不递归删除用户目录。
+    /// </summary>
+    private static void RetireBackendDirectory(string directory)
+    {
+        try
+        {
+            var info = new DirectoryInfo(directory);
+            if (!info.Exists) return;
+            info.Attributes &= ~FileAttributes.Hidden;
+            if (info.EnumerateFileSystemInfos().Any())
+            {
+                LogService.Warn($"卡片目录非空，已保留：{directory}");
+                return;
+            }
+            info.Delete();
+            LogService.Info($"已移除空卡片目录：{directory}");
+        }
+        catch (Exception ex)
+        {
+            LogService.Warn($"移除卡片目录失败：{directory}；{ex.GetType().Name}");
+        }
+    }
+
     private void DeleteFolder(BigFolderModel folder)
     {
         if (_config.Locked)
@@ -1441,6 +1564,11 @@ public partial class App : Application
         _desktopIcons?.RestoreAllItems(new[] { folder });
         if (restored > 0)
             LogService.Info($"删除视图前已还原 {restored} 个条目到桌面。");
+
+        // v1.15.0：InPlace 卡片删掉后再把它的桌面目录「取消隐藏并移除」——
+        // 此时目录已空（条目都还原了），删空目录不影响用户数据。
+        if (!string.IsNullOrWhiteSpace(folder.BackendDirectory))
+            RetireBackendDirectory(folder.BackendDirectory);
 
         var window = _windows.FirstOrDefault(w => ReferenceEquals(w.Folder, folder));
         if (window is not null)
@@ -1868,7 +1996,7 @@ public partial class App : Application
             // 保管库条目全部移回桌面（程序不在时用户仍要看到自己的图标），
             // keepStorage=true 只保留“应收纳”标记，下次启动由 Reconcile 重新收纳；
             // 旧的隐藏属性条目按 keepFlag=true 只恢复属性、保留标记。
-            int restored = _vault?.RestoreAll(_config.Folders, keepStorage: true) ?? 0;
+            int restored = _vault?.RestoreAll(_config.Folders, keepStorage: true, skipInPlace: true) ?? 0;
             if (restored > 0)
                 LogService.Info($"退出前已从保管库还原 {restored} 个条目到桌面。");
             _desktopIcons?.RestoreAllItems(_config.Folders, keepFlag: true);
@@ -1967,7 +2095,7 @@ public partial class App : Application
                 _panelRecycleTimer?.Stop();
                 // 兜底：即使未走 ExitApplication，也要把保管库条目与隐藏属性恢复，
                 // 否则进程结束时用户的桌面文件会“消失”。同样保留收纳标记。
-                _vault?.RestoreAll(_config.Folders, keepStorage: true);
+                _vault?.RestoreAll(_config.Folders, keepStorage: true, skipInPlace: true);
                 _desktopIcons?.RestoreAllItems(_config.Folders, keepFlag: true);
                 SaveNow();
                 _interaction?.Dispose();

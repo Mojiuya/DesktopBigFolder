@@ -49,4 +49,19 @@ internal static class AppPaths
         Directory.CreateDirectory(LogDirectory);
         Directory.CreateDirectory(IconCacheDirectory);
     }
+
+    /// <summary>
+    /// v1.15.0：把卡片名清洗成合法的文件夹名（桌面上的 InPlace 目录用）。
+    /// 只做字符级替换，不改语义；空名回退为“未命名”。
+    /// </summary>
+    public static string SanitizeFolderName(string? name)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var builder = new System.Text.StringBuilder();
+        foreach (var ch in (name ?? string.Empty).Trim())
+            builder.Append(Array.IndexOf(invalid, ch) >= 0 ? '_' : ch);
+        var cleaned = builder.ToString().TrimEnd('.', ' ');
+        if (cleaned.Length == 0) cleaned = "未命名";
+        return cleaned.Length <= 80 ? cleaned : cleaned[..80];
+    }
 }

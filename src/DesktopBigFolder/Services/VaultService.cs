@@ -198,15 +198,171 @@ internal sealed class VaultService
         }
     }
 
-    /// <summary>还原一个大文件夹的全部条目（删除视图、取件前使用）。</summary>
-    public int RestoreFolder(BigFolderModel folder, bool keepStorage = false)
+    /// <summary>
+    /// 还原一个大文件夹的全部条目（删除视图、取件前使用）。
+    /// <paramref name="skipInPlace"/> = true 用于**程序退出**：
+    /// InPlace 条目本来就住在桌面上的文件夹里，退出时不该搬动（v1.15.0）。
+    /// </summary>
+    public int RestoreFolder(BigFolderModel folder, bool keepStorage = false, bool skipInPlace = false)
     {
         int restored = 0;
         foreach (var item in folder.Items.ToArray())
         {
+            if (skipInPlace && IsInPlace(item)) continue;
             if (TryRestore(item, keepStorage, out _)) restored++;
         }
         return restored;
+    }
+
+    /// <summary>
+    /// v1.15.0：条目是否住在保管库之外（即桌面真实文件夹里）。
+    ///
+    /// 判定只看解析出的绝对路径是否落在 <see cref="Root"/> 之下，
+    /// 因此不需要额外的 schema 字段：绝对路径就是 InPlace 的标记。
+    /// </summary>
+    public bool IsInPlace(IconReference item)
+    {
+        var path = ResolveVaultPath(item);
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        try
+        {
+            var full = Path.GetFullPath(path);
+            var root = Path.GetFullPath(Root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            return !full.StartsWith(root, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// v1.15.0：把桌面上的项直接搬进卡片的 InPlace 目录（桌面上的真实文件夹）。
+    /// 同卷 rename，不复制；跨卷直接拒绝，绝不偷偷拷贝。
+    /// </summary>
+    public bool TryStoreInPlace(BigFolderModel folder, IconReference item, out string error)
+    {
+        error = string.Empty;
+        var directory = folder.BackendDirectory;
+        if (string.IsNullOrWhiteSpace(directory))
+        {
+            error = "卡片未配置 InPlace 目录";
+            return false;
+        }
+
+        _gate.Wait();
+        try
+        {
+            var source = item.SourcePath;
+            if (!File.Exists(source) && !Directory.Exists(source))
+            {
+                error = "源文件不存在";
+                return false;
+            }
+            if (!IsSameVolume(directory, source))
+            {
+                error = "跨卷，拒绝复制";
+                return false;
+            }
+
+            Directory.CreateDirectory(directory);
+            bool isDirectory = Directory.Exists(source);
+            var name = Path.GetFileName(source.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+            var destination = BuildUniquePath(directory, name, isDirectory);
+            if (!TryMovePath(source, destination, out error))
+                return false;
+
+            if (string.IsNullOrWhiteSpace(item.OriginalPath)) item.OriginalPath = source;
+            // 绝对路径即 InPlace 标记；旧版本读到时仍按保管库条目还原，不会丢文件。
+            item.VaultRelativePath = destination;
+            item.SourcePath = destination;
+            item.Storage = ItemStorage.Vault;
+            item.InVault = true;
+            item.HiddenByApp = false;
+            NativeMethods.NotifyDirectoryChanged(Path.GetDirectoryName(source));
+            LogService.Info($"已搬入桌面文件夹：{name} → {destination}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = ex.GetType().Name;
+            LogService.Warn($"搬入桌面文件夹失败：{item.SourcePath}；{error}");
+            return false;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// v1.15.0：把一张卡片的全部条目迁进它的 InPlace 目录，并记录 journal
+    /// （每行「源\t目标」），用于失败时逐条回滚。
+    /// </summary>
+    public int MigrateFolderInPlace(BigFolderModel folder, string targetDirectory,
+        List<string>? journal, out string error)
+    {
+        error = string.Empty;
+        int moved = 0;
+        _gate.Wait();
+        try
+        {
+            Directory.CreateDirectory(targetDirectory);
+            foreach (var item in folder.Items.ToArray())
+            {
+                var stored = ResolveVaultPath(item);
+                if (stored is null || (!File.Exists(stored) && !Directory.Exists(stored)))
+                {
+                    // 正常退出会把保管库文件还原到桌面：迁移要能接住这种状态。
+                    var original = item.OriginalPath;
+                    if (!string.IsNullOrWhiteSpace(original) &&
+                        (File.Exists(original) || Directory.Exists(original)))
+                    {
+                        stored = original;
+                    }
+                    else
+                    {
+                        LogService.Warn($"迁移跳过（文件不存在）：{item.DisplayName}");
+                        continue;
+                    }
+                }
+                if (!IsSameVolume(stored, targetDirectory))
+                {
+                    LogService.Warn($"迁移跳过（跨卷）：{item.DisplayName}");
+                    continue;
+                }
+
+                bool isDirectory = Directory.Exists(stored);
+                var name = Path.GetFileName(stored.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                var destination = BuildUniquePath(targetDirectory, name, isDirectory);
+                if (!TryMovePath(stored, destination, out var moveError))
+                {
+                    LogService.Warn($"迁移失败：{name}；{moveError}");
+                    error = moveError;
+                    continue;
+                }
+
+                journal?.Add($"{stored}\t{destination}");
+                item.VaultRelativePath = destination;
+                item.SourcePath = destination;
+                item.Storage = ItemStorage.Vault;
+                item.InVault = true;
+                item.HiddenByApp = false;
+                moved++;
+            }
+
+            folder.BackendDirectory = targetDirectory;
+            return moved;
+        }
+        catch (Exception ex)
+        {
+            error = ex.GetType().Name;
+            return moved;
+        }
+        finally
+        {
+            _gate.Release();
+        }
     }
 
     /// <summary>
@@ -234,7 +390,9 @@ internal sealed class VaultService
                 return true;
             }
 
-            var directory = Path.Combine(Root, target.Id);
+            var directory = string.IsNullOrWhiteSpace(target.BackendDirectory)
+                ? Path.Combine(Root, target.Id)
+                : target.BackendDirectory;
             Directory.CreateDirectory(directory);
             bool isDirectory = Directory.Exists(stored);
             var name = Path.GetFileName(stored.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
@@ -242,7 +400,11 @@ internal sealed class VaultService
             if (!TryMovePath(stored, destination, out error))
                 return false;
 
-            item.VaultRelativePath = Path.GetRelativePath(Root, destination);
+            // v1.15.0：目标是 InPlace 目录时必须写**绝对路径**（绝对路径即 InPlace 标记）；
+            // 写相对路径会得到 “..\..\Desktop\墙\x.lnk”，ResolveVaultPath 的越界保护会判成无效。
+            item.VaultRelativePath = string.IsNullOrWhiteSpace(target.BackendDirectory)
+                ? Path.GetRelativePath(Root, destination)
+                : destination;
             item.SourcePath = destination;
             item.InVault = true;
             LogService.Info($"保管库条目已换文件夹：{name} → {item.VaultRelativePath}");
@@ -261,11 +423,11 @@ internal sealed class VaultService
     }
 
     /// <summary>还原全部条目；程序退出时用 keepStorage=true 保留“应收纳”状态。</summary>
-    public int RestoreAll(IEnumerable<BigFolderModel> folders, bool keepStorage)
+    public int RestoreAll(IEnumerable<BigFolderModel> folders, bool keepStorage, bool skipInPlace = false)
     {
         int restored = 0;
         foreach (var folder in folders)
-            restored += RestoreFolder(folder, keepStorage);
+            restored += RestoreFolder(folder, keepStorage, skipInPlace);
         return restored;
     }
 
@@ -334,10 +496,15 @@ internal sealed class VaultService
                     // 上次退出时已移回桌面（正常重启路径），这里重新收纳。
                     item.SourcePath = original!;
                     item.InVault = false;
-                    if (!TryStore(folder, item, out var error))
+                    // v1.15.0：InPlace 卡片重新收回到它自己的桌面文件夹，而不是保管库。
+                    string storeError;
+                    bool ok = string.IsNullOrWhiteSpace(folder.BackendDirectory)
+                        ? TryStore(folder, item, out storeError)
+                        : TryStoreInPlace(folder, item, out storeError);
+                    if (!ok)
                     {
                         item.Storage = ItemStorage.Reference;
-                        LogService.Warn($"重新收纳失败，退化为引用并保持可见：{item.SourcePath}；{error}");
+                        LogService.Warn($"重新收纳失败，退化为引用并保持可见：{item.SourcePath}；{storeError}");
                     }
                     folderChanged = true;
                     continue;

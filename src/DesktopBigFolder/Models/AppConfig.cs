@@ -199,6 +199,15 @@ public sealed class BigFolderModel : INotifyPropertyChanged
 
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
 
+    /// <summary>
+    /// v1.15.0：InPlace 后端目录（桌面上的真实文件夹）。
+    /// 为空 = 沿用保管库（Vault）模型；非空 = 条目直接住在这个目录里，
+    /// 退出时不还原、启动时不重收，只隐藏这一个目录图标。
+    /// 旧版本会忽略该字段；因为条目的 VaultRelativePath 是绝对路径，
+    /// 旧版仍能正确还原，降级不会丢文件。
+    /// </summary>
+    public string? BackendDirectory { get; set; }
+
     public string Name
     {
         get => _name;
