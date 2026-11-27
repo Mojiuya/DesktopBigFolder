@@ -53,6 +53,24 @@ public enum ItemStorage
 }
 
 /// <summary>
+/// v1.15.3（schema 10）：整体存储模型的迁移状态。
+///
+/// 逐张卡片的实际目录记在 <see cref="BigFolderModel.BackendDirectory"/>，
+/// 这里只记录「全局是否已完成到 InPlace 的迁移」，用于：
+///  - 迁移脚本/命令判断能否再迁（已完成后不再重复扫描）；
+///  - 排障时一眼看出当前配置处于哪一代模型；
+///  - 未来若需要回滚，据此决定是否把条目搬回 Vault。
+/// </summary>
+public enum StorageModel
+{
+    /// <summary>旧模型：条目在 %LOCALAPPDATA%\...\Vault\&lt;folderId&gt;，退出还原、启动重收。</summary>
+    Vault = 0,
+
+    /// <summary>新模型：条目住在桌面上的同名真实文件夹里，零会话搬移、零复制。</summary>
+    InPlace = 1
+}
+
+/// <summary>
 /// v1.8.0：全局外观参数的取值范围与钳制规则。
 /// 托盘滑块、配置校验、布局计算共用同一份常量，避免三处各写一套数字。
 /// </summary>
@@ -103,9 +121,17 @@ public sealed class AppConfig
     /// v6：背景改为整屏一次模糊，任务栏模糊默认关闭（见 <see cref="BlurTaskbar"/>）；
     /// v7：移除卡片皮肤、主题扩为四种、新增卡片背景模糊与图标遮罩；
     /// v8：背景改为读取桌面壁纸层像素（兼容幻灯片与动态壁纸），新增“跟随动态壁纸”开关；
-    /// v9：彻底移除“大文件夹背景”高斯模糊及其实时刷新链路（旧配置里的对应字段被忽略）。
+    /// v9：彻底移除“大文件夹背景”高斯模糊及其实时刷新链路（旧配置里的对应字段被忽略）；
+    /// v10：新增 <see cref="StorageMode"/>，条目从保管库迁到桌面同名真实文件夹（InPlace）。
     /// </summary>
-    public int SchemaVersion { get; set; } = 9;
+    public int SchemaVersion { get; set; } = 10;
+
+    /// <summary>
+    /// v1.15.3：存储模型。默认 <see cref="StorageModel.Vault"/>，
+    /// 逐张迁移完成后由迁移流程置为 <see cref="StorageModel.InPlace"/>。
+    /// 旧版本读到未知枚举值会忽略该字段，仍按各条目的路径正常处理，不会丢文件。
+    /// </summary>
+    public StorageModel StorageMode { get; set; } = StorageModel.Vault;
 
     /// <summary>是否显示所有大文件夹名字（托盘全局开关）。</summary>
     public bool ShowNames { get; set; } = true;

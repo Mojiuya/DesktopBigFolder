@@ -738,7 +738,22 @@ internal static class SelfTestRunner
             var maskConfig = new AppConfig { SchemaVersion = 7, IconMask = (IconMask)42 };
             ConfigService.Normalize(maskConfig);
             Check("v12.2 遮罩越界回落“无”", maskConfig.IconMask == IconMask.None);
-            Check("v12.3 配置结构版本为 9", new AppConfig().SchemaVersion == 9);
+            Check("v12.3 配置结构版本为 10", new AppConfig().SchemaVersion == 10);
+
+            // v1.15.3：schema 10 新增 StorageMode；旧配置（schema 9）读入后应默认 Vault，
+            // 枚举越界值也要回落，避免未来手改配置把程序带进未定义状态。
+            Check("v15.3 默认存储模型为 Vault", new AppConfig().StorageMode == StorageModel.Vault);
+            var legacyStorage = new AppConfig { SchemaVersion = 9 };
+            ConfigService.Normalize(legacyStorage);
+            Check("v15.3 旧配置读入后 StorageMode=Vault 且 schema 升到 10",
+                legacyStorage.StorageMode == StorageModel.Vault && legacyStorage.SchemaVersion == 10,
+                $"mode={legacyStorage.StorageMode} schema={legacyStorage.SchemaVersion}");
+            var badStorage = new AppConfig { StorageMode = (StorageModel)9 };
+            ConfigService.Normalize(badStorage);
+            Check("v15.3 StorageMode 越界回落 Vault", badStorage.StorageMode == StorageModel.Vault);
+            var inPlaceCfg = new AppConfig { StorageMode = StorageModel.InPlace, SchemaVersion = 10 };
+            ConfigService.Normalize(inPlaceCfg);
+            Check("v15.3 InPlace 模型不被 Normalize 改写", inPlaceCfg.StorageMode == StorageModel.InPlace);
 
             // ---- v12.3：界面用语统一（只叫“大文件夹”）----
             var uiTexts = new[]

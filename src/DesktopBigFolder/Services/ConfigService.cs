@@ -96,9 +96,12 @@ internal sealed class ConfigService
         //     新增卡片背景模糊与图标遮罩。
         // v8：背景改读桌面壁纸层像素，新增“跟随动态壁纸”开关（默认关，静态壁纸无需开启）。
         // v9：移除“大文件夹背景”高斯模糊与实时刷新；旧配置里的对应字段不再有对应属性，直接忽略。
+        // v10：新增 StorageMode，条目从保管库迁到桌面同名真实文件夹（InPlace）。
+        //      旧配置 incoming=9 时不做数据迁移，各条目的路径字段已足以表达位置。
         int incoming = config.SchemaVersion;
-        config.SchemaVersion = 9;
+        config.SchemaVersion = 10;
         if (incoming < 6) config.BlurTaskbar = false;
+        if (!Enum.IsDefined(config.StorageMode)) config.StorageMode = StorageModel.Vault;
         config.Folders ??= new List<BigFolderModel>();
         config.NameFontSize = NameStyle.Clamp(config.NameFontSize);
         if (string.IsNullOrWhiteSpace(config.NameFontFamily))

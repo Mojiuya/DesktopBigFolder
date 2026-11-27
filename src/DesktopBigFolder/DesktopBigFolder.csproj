@@ -39,9 +39,9 @@
       工作站非并发 GC 的停顿在毫秒级，本程序的交互感受不到。
     -->
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
-    <Version>1.15.2</Version>
-    <FileVersion>1.15.2.0</FileVersion>
-    <InformationalVersion>1.15.2</InformationalVersion>
+    <Version>1.15.4</Version>
+    <FileVersion>1.15.4.0</FileVersion>
+    <InformationalVersion>1.15.4</InformationalVersion>
   </PropertyGroup>
 
   <ItemGroup>

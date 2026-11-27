@@ -458,6 +458,25 @@ internal sealed class VaultService
                 var item = folder.Items[i];
                 if (item.Storage != ItemStorage.Vault)
                 {
+                    // v1.15.4：InPlace 卡片里残留的「桌面引用」自愈。
+                    //
+                    // 典型来源：文件被更高完整性级别或安全软件保护，迁移时普通权限搬不动
+                    // （能读能复制，但 rename 返回 ERROR_ACCESS_DENIED），只能降级为引用、
+                    // 文件留在桌面根目录。用户以管理员身份启动一次，这里就会把它真正搬进
+                    // 卡片的桌面文件夹，转成正常的 InPlace 条目；普通权限下这次尝试只会
+                    // 静默失败一次，不改变任何状态。
+                    if (item.Storage == ItemStorage.Reference &&
+                        _requireDesktop &&
+                        !string.IsNullOrWhiteSpace(folder.BackendDirectory) &&
+                        DesktopIconService.IsOnDesktop(item.SourcePath))
+                    {
+                        if (TryStoreInPlace(folder, item, out _))
+                        {
+                            folderChanged = true;
+                            LogService.Info($"桌面残留条目已归位：{item.DisplayName} → {folder.BackendDirectory}");
+                        }
+                    }
+
                     // 升级迁移：旧版本用“隐藏属性”收纳的桌面项（HiddenByApp=true）改为保管库收纳。
                     // 这样升级后用户已有的收纳条目也会真正从桌面消失，而不是只变淡。
                     if (item.Storage == ItemStorage.Reference && item.HiddenByApp && _requireDesktop)
