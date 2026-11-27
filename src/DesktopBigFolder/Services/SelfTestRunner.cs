@@ -1294,6 +1294,14 @@ internal static class SelfTestRunner
                 File.Exists(Path.Combine(backendDir, "c.lnk")), storeError);
             Check("v15 搬入后按 InPlace 识别", probe.IsInPlace(droppingItem));
 
+            // v1.15.1：后端目录必须同时带 Hidden + System。只设 Hidden 时，
+            // 资源管理器开「显示隐藏的项目」仍会在桌面上留一个半透明图标（用户反馈）。
+            VaultService.ApplyBackendAttributes(backendDir);
+            var backendAttrs = new DirectoryInfo(backendDir).Attributes;
+            Check("v15.1 卡片目录同时隐藏且标记为系统",
+                backendAttrs.HasFlag(FileAttributes.Hidden) && backendAttrs.HasFlag(FileAttributes.System),
+                backendAttrs.ToString());
+
             // 迁移函数：把保管库里的项搬进卡片目录，并写 journal / 记住后端目录。
             var migrateSandbox = Path.Combine(Path.GetTempPath(), "dbf-mig-" + Guid.NewGuid().ToString("N"));
             var migrateVault = Path.Combine(migrateSandbox, "vault");

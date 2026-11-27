@@ -266,6 +266,7 @@ internal sealed class VaultService
             }
 
             Directory.CreateDirectory(directory);
+            ApplyBackendAttributes(directory);
             bool isDirectory = Directory.Exists(source);
             var name = Path.GetFileName(source.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
             var destination = BuildUniquePath(directory, name, isDirectory);
@@ -308,6 +309,7 @@ internal sealed class VaultService
         try
         {
             Directory.CreateDirectory(targetDirectory);
+            ApplyBackendAttributes(targetDirectory);
             foreach (var item in folder.Items.ToArray())
             {
                 var stored = ResolveVaultPath(item);
@@ -394,6 +396,9 @@ internal sealed class VaultService
                 ? Path.Combine(Root, target.Id)
                 : target.BackendDirectory;
             Directory.CreateDirectory(directory);
+            // 目标是 InPlace 卡片时，新建出来的目录要立刻隐身（跨卡片拖到一张空卡片会走到这里）。
+            if (!string.IsNullOrWhiteSpace(target.BackendDirectory))
+                ApplyBackendAttributes(directory);
             bool isDirectory = Directory.Exists(stored);
             var name = Path.GetFileName(stored.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
             var destination = BuildUniquePath(directory, name, isDirectory);
@@ -736,8 +741,7 @@ internal sealed class VaultService
     }
 
     /// <summary>移动文件或目录；同卷内 File.Move / Directory.Move 为原子重命名。</summary>
-    public static bool TryMovePath(string source, string destination, out string error)
-    {
+    public static bool TryMovePath(string source, string destination, out string error)    {
         error = string.Empty;
         try
         {
@@ -756,6 +760,29 @@ internal sealed class VaultService
         {
             error = ex.GetType().Name;
             return false;
+        }
+    }
+
+    /// <summary>
+    /// v1.15.1：给 InPlace 卡片的后端目录打上「隐藏 + 系统」属性。
+    ///
+    /// 只设 Hidden 时，资源管理器一旦开启「显示隐藏的项目」，桌面上仍会留下一个
+    /// 半透明的文件夹图标（用户实际反馈）。补上 System 后与 `System Volume Information`、
+    /// `$RECYCLE.BIN` 同级隐身：默认视图与「显示隐藏的项目」都看不见，
+    /// 只有再勾选「隐藏受保护的操作系统文件」才露出。
+    /// 属性位属于元数据，0 字节、随时可逆，不产生任何数据块。
+    /// </summary>
+    public static void ApplyBackendAttributes(string directory)
+    {
+        try
+        {
+            var info = new DirectoryInfo(directory);
+            if (!info.Exists) return;
+            info.Attributes |= FileAttributes.Hidden | FileAttributes.System;
+        }
+        catch (Exception ex)
+        {
+            LogService.Warn($"设置卡片目录隐藏属性失败：{directory}；{ex.GetType().Name}");
         }
     }
 }

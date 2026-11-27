@@ -1504,7 +1504,16 @@ public partial class App : Application
     /// <summary>
     /// v1.15.0：隐藏/取消隐藏卡片的后端目录。
     /// InPlace 模型下桌面上只藏这**一个**图标，而不是逐个隐藏 N 个条目。
+    ///
+    /// v1.15.1：只设 <see cref="FileAttributes.Hidden"/> 不够——用户在资源管理器里
+    /// 打开「显示隐藏的项目」后，目录仍会以半透明图标留在桌面上（用户实际反馈）。
+    /// 这里补上 <see cref="FileAttributes.System"/>，与 `System Volume Information`、
+    /// `$RECYCLE.BIN` 同一种隐身手段：默认视图看不见，「显示隐藏的项目」也看不见，
+    /// 只有额外勾选「隐藏受保护的操作系统文件」才会露出。
+    /// 属性位是元数据操作，0 字节、可逆，不涉及任何文件复制。
     /// </summary>
+    private const FileAttributes BackendHideMask = FileAttributes.Hidden | FileAttributes.System;
+
     private static void SetDirectoryHidden(string directory, bool hidden)
     {
         try
@@ -1512,8 +1521,8 @@ public partial class App : Application
             var info = new DirectoryInfo(directory);
             if (!info.Exists) return;
             info.Attributes = hidden
-                ? info.Attributes | FileAttributes.Hidden
-                : info.Attributes & ~FileAttributes.Hidden;
+                ? info.Attributes | BackendHideMask
+                : info.Attributes & ~BackendHideMask;
         }
         catch (Exception ex)
         {
@@ -1531,7 +1540,9 @@ public partial class App : Application
         {
             var info = new DirectoryInfo(directory);
             if (!info.Exists) return;
-            info.Attributes &= ~FileAttributes.Hidden;
+            // 与 SetDirectoryHidden 对称：Hidden + System 一起去掉，
+            // 否则目录会以「系统文件夹」身份留在桌面上，普通删除还会弹二次确认。
+            info.Attributes &= ~BackendHideMask;
             if (info.EnumerateFileSystemInfos().Any())
             {
                 LogService.Warn($"卡片目录非空，已保留：{directory}");
