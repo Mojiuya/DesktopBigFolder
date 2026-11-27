@@ -1505,29 +1505,31 @@ public partial class App : Application
     /// v1.15.0：隐藏/取消隐藏卡片的后端目录。
     /// InPlace 模型下桌面上只藏这**一个**图标，而不是逐个隐藏 N 个条目。
     ///
-    /// v1.15.1：只设 <see cref="FileAttributes.Hidden"/> 不够——用户在资源管理器里
-    /// 打开「显示隐藏的项目」后，目录仍会以半透明图标留在桌面上（用户实际反馈）。
-    /// 这里补上 <see cref="FileAttributes.System"/>，与 `System Volume Information`、
-    /// `$RECYCLE.BIN` 同一种隐身手段：默认视图看不见，「显示隐藏的项目」也看不见，
-    /// 只有额外勾选「隐藏受保护的操作系统文件」才会露出。
-    /// 属性位是元数据操作，0 字节、可逆，不涉及任何文件复制。
+    /// v1.15.1：掩码为 `Hidden + System`（见 <see cref="VaultService.BackendHideMask"/>）。
+    /// v1.15.2：收口到 <see cref="VaultService.SetBackendHidden"/>，隐藏与恢复共用同一掩码。
     /// </summary>
-    private const FileAttributes BackendHideMask = FileAttributes.Hidden | FileAttributes.System;
-
     private static void SetDirectoryHidden(string directory, bool hidden)
+        => VaultService.SetBackendHidden(directory, hidden);
+
+    /// <summary>
+    /// v1.15.2：退出时把 InPlace 卡片的后端目录恢复为**可见**。
+    ///
+    /// 与启动时的 <c>SetDirectoryHidden(..., true)</c> 成对：程序运行期间桌面保持干净，
+    /// 程序一退出就把文件夹还原出来——用户随时能在桌面上打开、备份、取走文件。
+    /// 只改属性位（0 字节），不搬任何文件，也不影响 InPlace 的「退出不还原」语义。
+    /// 崩溃/被强杀时这段代码不会执行，目录会保持隐身；此时重新启动一次程序再正常退出即可恢复。
+    /// </summary>
+    private void ReleaseBackendDirectories()
     {
-        try
+        int released = 0;
+        foreach (var folder in _config.Folders)
         {
-            var info = new DirectoryInfo(directory);
-            if (!info.Exists) return;
-            info.Attributes = hidden
-                ? info.Attributes | BackendHideMask
-                : info.Attributes & ~BackendHideMask;
+            if (string.IsNullOrWhiteSpace(folder.BackendDirectory)) continue;
+            SetDirectoryHidden(folder.BackendDirectory, false);
+            released++;
         }
-        catch (Exception ex)
-        {
-            LogService.Warn($"设置卡片目录隐藏属性失败：{directory}；{ex.GetType().Name}");
-        }
+        if (released > 0)
+            LogService.Info($"已恢复 {released} 个卡片目录为可见（文件仍留在原处）。");
     }
 
     /// <summary>
@@ -1542,7 +1544,7 @@ public partial class App : Application
             if (!info.Exists) return;
             // 与 SetDirectoryHidden 对称：Hidden + System 一起去掉，
             // 否则目录会以「系统文件夹」身份留在桌面上，普通删除还会弹二次确认。
-            info.Attributes &= ~BackendHideMask;
+            VaultService.SetBackendHidden(directory, false);
             if (info.EnumerateFileSystemInfos().Any())
             {
                 LogService.Warn($"卡片目录非空，已保留：{directory}");
@@ -2011,6 +2013,8 @@ public partial class App : Application
             if (restored > 0)
                 LogService.Info($"退出前已从保管库还原 {restored} 个条目到桌面。");
             _desktopIcons?.RestoreAllItems(_config.Folders, keepFlag: true);
+            // v1.15.2：InPlace 卡片目录必须随退出恢复可见，否则文件被 Hidden|System 藏死。
+            ReleaseBackendDirectories();
             SaveNow();
             _interaction?.Dispose();
             _interaction = null;
@@ -2108,6 +2112,8 @@ public partial class App : Application
                 // 否则进程结束时用户的桌面文件会“消失”。同样保留收纳标记。
                 _vault?.RestoreAll(_config.Folders, keepStorage: true, skipInPlace: true);
                 _desktopIcons?.RestoreAllItems(_config.Folders, keepFlag: true);
+                // v1.15.2：未走 ExitApplication 的退出路径也要把卡片目录放出来。
+                ReleaseBackendDirectories();
                 SaveNow();
                 _interaction?.Dispose();
                 if (_displayChangeSubscribed)

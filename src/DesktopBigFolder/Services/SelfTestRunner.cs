@@ -1302,6 +1302,14 @@ internal static class SelfTestRunner
                 backendAttrs.HasFlag(FileAttributes.Hidden) && backendAttrs.HasFlag(FileAttributes.System),
                 backendAttrs.ToString());
 
+            // v1.15.2：退出时必须能用同一份掩码把两位都清掉。
+            // 只清 Hidden 会让目录以「系统文件夹」身份继续隐身——用户退出后依然找不回。
+            VaultService.SetBackendHidden(backendDir, false);
+            var releasedAttrs = new DirectoryInfo(backendDir).Attributes;
+            Check("v15.2 退出可清除后端目录隐身（Hidden 与 System 同清）",
+                !releasedAttrs.HasFlag(FileAttributes.Hidden) && !releasedAttrs.HasFlag(FileAttributes.System),
+                releasedAttrs.ToString());
+
             // 迁移函数：把保管库里的项搬进卡片目录，并写 journal / 记住后端目录。
             var migrateSandbox = Path.Combine(Path.GetTempPath(), "dbf-mig-" + Guid.NewGuid().ToString("N"));
             var migrateVault = Path.Combine(migrateSandbox, "vault");

@@ -764,7 +764,7 @@ internal sealed class VaultService
     }
 
     /// <summary>
-    /// v1.15.1：给 InPlace 卡片的后端目录打上「隐藏 + 系统」属性。
+    /// v1.15.1：InPlace 后端目录的隐藏属性掩码——`Hidden + System`。
     ///
     /// 只设 Hidden 时，资源管理器一旦开启「显示隐藏的项目」，桌面上仍会留下一个
     /// 半透明的文件夹图标（用户实际反馈）。补上 System 后与 `System Volume Information`、
@@ -772,17 +772,30 @@ internal sealed class VaultService
     /// 只有再勾选「隐藏受保护的操作系统文件」才露出。
     /// 属性位属于元数据，0 字节、随时可逆，不产生任何数据块。
     /// </summary>
-    public static void ApplyBackendAttributes(string directory)
+    public const FileAttributes BackendHideMask = FileAttributes.Hidden | FileAttributes.System;
+
+    /// <summary>
+    /// v1.15.2：设置/清除后端目录的隐身属性。启动时隐藏、退出时恢复都走这里，
+    /// 保证两个方向用的是同一份掩码（否则很容易出现「加得上、清不掉」）。
+    /// </summary>
+    public static void SetBackendHidden(string directory, bool hidden)
     {
         try
         {
             var info = new DirectoryInfo(directory);
             if (!info.Exists) return;
-            info.Attributes |= FileAttributes.Hidden | FileAttributes.System;
+            info.Attributes = hidden
+                ? info.Attributes | BackendHideMask
+                : info.Attributes & ~BackendHideMask;
         }
         catch (Exception ex)
         {
             LogService.Warn($"设置卡片目录隐藏属性失败：{directory}；{ex.GetType().Name}");
         }
     }
+
+    /// <summary>
+    /// v1.15.1：给 InPlace 卡片的后端目录打上「隐藏 + 系统」属性（新建目录后立即隐身）。
+    /// </summary>
+    public static void ApplyBackendAttributes(string directory) => SetBackendHidden(directory, true);
 }
