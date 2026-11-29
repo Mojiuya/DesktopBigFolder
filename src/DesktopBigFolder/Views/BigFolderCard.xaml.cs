@@ -437,6 +437,8 @@ public partial class BigFolderCard : UserControl
     {
         if (_folder is null || _icons is null || _rebuilding) return;
         _rebuilding = true;
+        // v1.16.2：重建会换掉所有瓦片，共享提示必须先收起来，否则会悬在旧位置。
+        HoverTip.Cancel();
         try
         {
             // 重建会隐藏名字编辑框；若此时仍在重命名，先复位状态，
@@ -770,13 +772,18 @@ public partial class BigFolderCard : UserControl
 
     private void OnTileActivated(IconReference item)
     {
+        // v1.16.2：启动程序/打开条目时提示没有意义了，立即收起。
+        HoverTip.Cancel();
         // v1.13.6：单击启动后，重命名过程中的误触更容易发生——此时用户的意图是
         // 编辑名字，单击图标只该当作“点到别处”，由改名流程自己提交/取消。
         if (_renaming) return;
         ItemActivated?.Invoke(_folder!, item);
     }
     private void OnTileContextMenu(IconReference item, Point screenPoint)
-        => ItemContextMenuRequested?.Invoke(_folder!, item, screenPoint);
+    {
+        HoverTip.Cancel();
+        ItemContextMenuRequested?.Invoke(_folder!, item, screenPoint);
+    }
 
     /// <summary>图标在卡片外松手：交给 App 执行“取出”。锁定状态下 IconTile 不会发起拖出。</summary>
     private void OnTileTakeOut(IconReference item, Point screenPoint)
@@ -1141,6 +1148,8 @@ public partial class BigFolderCard : UserControl
         // 功能 8：先让卡片拿到键盘焦点，随后 Delete 才能通过 PreviewKeyDown 到达。
         Focus();
         Keyboard.Focus(this);
+        // v1.16.2：开始拖卡片时把共享提示收掉，免得提示框留在原地。
+        HoverTip.Cancel();
         _movePressed = true;
         _moving = false;
         _movePressPoint = point;
@@ -1242,6 +1251,7 @@ public partial class BigFolderCard : UserControl
     private void OnResizeGripDown(object sender, MouseButtonEventArgs e)
     {
         if (sender is not Border grip || _folder is null || _locked || e.ChangedButton != MouseButton.Left) return;
+        HoverTip.Cancel();
         _resizeGrip = grip;
         _resizeDirection = grip.Tag as string ?? string.Empty;
         _resizeStartScreen = PointToScreen(e.GetPosition(this));

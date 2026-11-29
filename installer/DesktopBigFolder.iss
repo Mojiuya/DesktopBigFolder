@@ -7,7 +7,7 @@
 ; ============================================================
 
 #define MyAppName "大文件夹"
-#define MyAppVersion "1.16.1"
+#define MyAppVersion "1.16.2"
 #define MyAppPublisher "DesktopBigFolder"
 #define MyAppExeName "DesktopBigFolder.exe"
 #define MyAppId "{{0AA9D7A7-2CA1-46A0-9D04-72020C9BBBD9}"

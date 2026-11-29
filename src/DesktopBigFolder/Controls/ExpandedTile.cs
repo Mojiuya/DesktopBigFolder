@@ -55,8 +55,7 @@ public sealed class ExpandedTile : Border
         CornerRadius = new CornerRadius(22);
         SnapsToDevicePixels = true;
         UseLayoutRounding = true;
-        ToolTip = string.IsNullOrWhiteSpace(item.DisplayName) ? item.SourcePath : item.DisplayName;
-        ToolTipService.SetShowDuration(this, 8000);
+        // v1.16.2：提示改由共享 HoverTip 显示（见 MouseEnter），这里不再挂 WPF ToolTip。
 
         // 缩放以自身中心为原点、平移量是绝对像素：
         // 因此 t=0 时“瓦片中心 = 卡片里该格中心、尺寸 = 卡片里的图标大小”。
@@ -112,11 +111,16 @@ public sealed class ExpandedTile : Border
         {
             _hovered = true;
             if (!_dragging) Background = HoverBrush;
+            // v1.16.2：展开视图同样改用共享提示，避免几十个图标各建一个提示弹窗。
+            HoverTip.Schedule(this, string.IsNullOrWhiteSpace(item.DisplayName)
+                ? item.SourcePath
+                : item.DisplayName);
         };
         MouseLeave += (_, _) =>
         {
             _hovered = false;
             if (!_dragging) Background = Brushes.Transparent;
+            HoverTip.Cancel();
         };
 
         PreviewMouseLeftButtonDown += OnMouseDown;
@@ -412,6 +416,7 @@ public sealed class ExpandedTile : Border
     /// <summary>面板销毁时解除事件订阅，避免泄漏。</summary>
     public void Detach()
     {
+        HoverTip.Cancel();
         Activated = null;
         ContextMenuRequested = null;
         DragStarted = null;

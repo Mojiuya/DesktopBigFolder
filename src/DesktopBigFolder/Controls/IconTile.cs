@@ -58,8 +58,9 @@ public sealed class IconTile : Border
         Cursor = Cursors.Hand;
         SnapsToDevicePixels = true;
         UseLayoutRounding = true;
-        ToolTip = string.IsNullOrWhiteSpace(item.DisplayName) ? item.SourcePath : item.DisplayName;
-        ToolTipService.SetShowDuration(this, 8000);
+        // v1.16.2：不再给每个瓦片挂 ToolTip。WPF 会为每个元素建一个提示弹窗，
+        // 9 个图标悬停一轮就留下十几 MB（见 HoverTip 注释里的基准数字）。
+        // 改由全程序唯一的 HoverTip 窗口显示，文字在这里按需取。
 
         var host = new Grid();
         host.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -100,11 +101,16 @@ public sealed class IconTile : Border
         // 默认值先取全局资源；卡片会把当前主题的调色板通过 ApplyPalette 覆盖进来。
         _hoverBrush = (Brush)Application.Current.Resources["TileHoverBrush"];
 
-        MouseEnter += (_, _) => Background = _hoverBrush;
+        MouseEnter += (_, _) =>
+        {
+            Background = _hoverBrush;
+            HoverTip.Schedule(this, TipText);
+        };
         MouseLeave += (_, _) =>
         {
             Background = Brushes.Transparent;
             _pressed = false;
+            HoverTip.Cancel();
         };
 
         PreviewMouseLeftButtonDown += OnMouseDown;
@@ -115,6 +121,11 @@ public sealed class IconTile : Border
     }
 
     public IconReference Item { get; }
+
+    /// <summary>共享提示要显示的文字：优先显示名，空则退回路径。</summary>
+    public string TipText => string.IsNullOrWhiteSpace(Item.DisplayName)
+        ? Item.SourcePath
+        : Item.DisplayName;
 
     public event Action<IconReference>? Activated;
     public event Action<IconReference, Point>? ContextMenuRequested;
@@ -197,7 +208,7 @@ public sealed class IconTile : Border
         if (e.PropertyName is nameof(IconReference.Icon) or nameof(IconReference.DisplayName) or nameof(IconReference.SourcePath))
         {
             ApplyIcon(Item.Icon);
-            ToolTip = string.IsNullOrWhiteSpace(Item.DisplayName) ? Item.SourcePath : Item.DisplayName;
+            // 提示文字是按需读取的（TipText），改名后不需要再同步一份到此控件。
             _name.Text = Item.DisplayName;
         }
     }
@@ -382,6 +393,8 @@ public sealed class IconTile : Border
     public void Detach()
     {
         CancelDrag();
+        // v1.16.2：卡片重建会销毁瓦片，共享提示必须立刻收掉，否则会留在空处。
+        HoverTip.Cancel();
         Item.PropertyChanged -= OnItemPropertyChanged;
         Activated = null;
         ContextMenuRequested = null;

@@ -137,6 +137,21 @@ public partial class App : Application
                 return;
             }
 
+            // v1.16.2：悬停内存基准（--hover-bench[=<log>]）。dev 诊断：屏幕外建一张卡片，
+            // 分三组切高亮 / 开关提示 / 混跑，逐轮记录内存与句柄。不创建可见窗口。
+            var benchArg = _startupArgs.FirstOrDefault(a =>
+                a.Equals("--hover-bench", StringComparison.OrdinalIgnoreCase) ||
+                a.StartsWith("--hover-bench=", StringComparison.OrdinalIgnoreCase));
+            if (benchArg is not null)
+            {
+                var benchLog = benchArg.StartsWith("--hover-bench=", StringComparison.OrdinalIgnoreCase)
+                    ? benchArg["--hover-bench=".Length..].Trim('"')
+                    : Path.Combine(AppPaths.Root, "hover-bench.log");
+                int benchCode = HoverBench.Run(benchLog);
+                Shutdown(benchCode);
+                return;
+            }
+
             // v1.16.1：缩略区瓦片对比图（--thumb-preview=<png>）。
             // 与 --glass-preview 同类：只渲染、不建窗口、不读配置，用于回归比对。
             var thumbArg = _startupArgs.FirstOrDefault(a =>
@@ -1250,6 +1265,8 @@ public partial class App : Application
     private void OpenPanel(BigFolderModel folder)
     {
         if (_icons is null) return;
+        // v1.16.2：展开时收起共享提示，面板盖上来之前不留残影。
+        Controls.HoverTip.Cancel();
         if (_references is not null)
         {
             int removed = _references.RemoveInvalid(folder);
@@ -2176,6 +2193,8 @@ public partial class App : Application
                 _saveTimer?.Stop();
                 _trimTimer?.Stop();
                 _panelRecycleTimer?.Stop();
+                // v1.16.2：共享提示窗是独立 HWND，退出时显式释放。
+                Controls.HoverTip.Shutdown();
                 // 兜底：即使未走 ExitApplication，也要把保管库条目与隐藏属性恢复，
                 // 否则进程结束时用户的桌面文件会“消失”。同样保留收纳标记。
                 _vault?.RestoreAll(_config.Folders, keepStorage: true, skipInPlace: true);

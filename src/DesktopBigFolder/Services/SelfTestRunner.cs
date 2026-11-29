@@ -809,6 +809,31 @@ internal static class SelfTestRunner
             });
             Check("v16.1 没按下过的松手不展开", expandCount == 1, $"expanded={expandCount}");
 
+            // ---- v1.16.2：共享提示（不再每个图标一个 ToolTip 弹窗）----
+            // 基准数据：9 个独立提示各开一次会留下约 14.6 MB 且不回落；
+            // 换成单一共享窗口后 18 次开关只有 1.3 MB。这里钉住「瓦片不挂 ToolTip」与落点规则。
+            Check("v16.2 瓦片不再挂 ToolTip（图标）",
+                new IconTile(new IconReference { SourcePath = "C:\\x.lnk", DisplayName = "x" }, 88, 56, 24)
+                    .ToolTip is null);
+            Check("v16.2 瓦片不再挂 ToolTip（缩略区）", thumbTile.ToolTip is null);
+            Check("v16.2 共享提示仍是 500ms 延迟", HoverTip.ShowDelayMs == 500);
+
+            var tipBounds = new Rect(0, 0, 1920, 1080);
+            var tipAnchor = new Rect(500, 500, 88, 88);
+            var tipSize = new Size(120, 30);
+            var below = HoverTip.PlaceTip(tipAnchor, tipSize, tipBounds);
+            Check("v16.2 提示默认在图标正下方居中",
+                Math.Abs(below.X - 484) < 0.01 && Math.Abs(below.Y - 596) < 0.01,
+                below.ToString());
+            var above = HoverTip.PlaceTip(new Rect(500, 1030, 88, 88), tipSize, tipBounds);
+            Check("v16.2 下方放不下时翻到图标上方",
+                Math.Abs(above.Y - 992) < 0.01, above.ToString());
+            var clamped = HoverTip.PlaceTip(new Rect(1900, 300, 88, 56), tipSize, tipBounds);
+            Check("v16.2 贴右边缘时夹回屏幕内",
+                Math.Abs(clamped.X - 1800) < 0.01, clamped.ToString());
+            var clampedLeft = HoverTip.PlaceTip(new Rect(-40, 300, 88, 56), tipSize, tipBounds);
+            Check("v16.2 贴左边缘时夹回屏幕内", Math.Abs(clampedLeft.X) < 0.01, clampedLeft.ToString());
+
             // ---- v12.3：界面用语统一（只叫“大文件夹”）----
             var uiTexts = new[]
             {

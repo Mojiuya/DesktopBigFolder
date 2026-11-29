@@ -895,6 +895,8 @@ public partial class ExpandedPanelWindow : Window
     public void HidePanel()
     {
         LogService.Info($"展开视图：收起请求（可见={IsVisible}, 动画中={_closing}）。");
+        // v1.16.2：收起时先关共享提示，避免提示框悬在正在缩回的图标上。
+        Controls.HoverTip.Cancel();
         if (!IsVisible || _closing) return;
         _closing = true;
         ResetDragState();

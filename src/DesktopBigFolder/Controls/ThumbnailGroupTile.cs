@@ -31,6 +31,9 @@ public sealed class ThumbnailGroupTile : Border
     /// <summary>悬停底色，来自卡片调色板；主题切换时卡片会整块重建并传新值。</summary>
     private readonly Brush _hoverBrush;
 
+    /// <summary>共享提示的文字（“单击展开全部 / 还有 N 个”）。</summary>
+    private readonly string? _tipText;
+
     public ThumbnailGroupTile(
         IReadOnlyList<BitmapSource?> icons,
         CardMetrics metrics,
@@ -59,8 +62,8 @@ public sealed class ThumbnailGroupTile : Border
 
         if (!string.IsNullOrEmpty(toolTip))
         {
-            ToolTip = toolTip;
-            ToolTipService.SetShowDuration(this, 8000);
+            // v1.16.2：不再挂 WPF ToolTip（每元素一个弹窗），改由共享 HoverTip 显示。
+            _tipText = toolTip!;
         }
 
         var shape = GridLayoutCalculator.ThumbnailGridShape(count);
@@ -109,11 +112,16 @@ public sealed class ThumbnailGroupTile : Border
             Child = grid;
         }
 
-        MouseEnter += (_, _) => SetHovered(true);
+        MouseEnter += (_, _) =>
+        {
+            SetHovered(true);
+            HoverTip.Schedule(this, _tipText);
+        };
         MouseLeave += (_, _) =>
         {
             _pressed = false;
             SetHovered(false);
+            HoverTip.Cancel();
         };
         MouseLeftButtonDown += (_, e) =>
         {
