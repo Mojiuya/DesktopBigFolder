@@ -122,9 +122,11 @@ public sealed class AppConfig
     /// v7：移除卡片皮肤、主题扩为四种、新增卡片背景模糊与图标遮罩；
     /// v8：背景改为读取桌面壁纸层像素（兼容幻灯片与动态壁纸），新增“跟随动态壁纸”开关；
     /// v9：彻底移除“大文件夹背景”高斯模糊及其实时刷新链路（旧配置里的对应字段被忽略）；
-    /// v10：新增 <see cref="StorageMode"/>，条目从保管库迁到桌面同名真实文件夹（InPlace）。
+    /// v10：新增 <see cref="StorageMode"/>，条目从保管库迁到桌面同名真实文件夹（InPlace）；
+    /// v11：移除“连任务栏一起模糊”（展开背景改为纯全屏壁纸模糊，始终覆盖任务栏），
+    ///      模糊半径改为同时作用于卡片与展开背景，新增 <see cref="DisableAnimations"/>。
     /// </summary>
-    public int SchemaVersion { get; set; } = 10;
+    public int SchemaVersion { get; set; } = 11;
 
     /// <summary>
     /// v1.15.3：存储模型。默认 <see cref="StorageModel.Vault"/>，
@@ -173,20 +175,19 @@ public sealed class AppConfig
     public IconMask IconMask { get; set; } = IconMask.None;
 
     /// <summary>
-    /// v1.8.0：展开视图背景的高斯模糊半径（DIP，0–30）。
-    /// 0 表示不模糊（清晰壁纸），托盘滑块无级调节，改后下次展开生效。
+    /// v1.8.0：模糊数值（DIP，0–30，整数）。
+    ///
+    /// v1.17.0 起同时作用于两处：**大文件夹卡片的磨砂程度**与**展开背景的模糊程度**；
+    /// 0 = 关闭模糊——卡片退成纯色调玻璃（不铺壁纸），展开背景显示清晰壁纸。
+    /// 字段名沿用旧名，避免老配置里的数值丢失（JSON 键不变）。
     /// </summary>
     public double PanelBlurRadius { get; set; } = AppearanceLimits.DefaultPanelBlurRadius;
 
     /// <summary>
-    /// 展开时是否连 Windows 任务栏一起模糊。
-    ///
-    /// v1.8.0 默认 true（任务栏那一圈单独糊一遍贴回来）。
-    /// v1.8.1 默认改为 false：背景改成“整屏一张图、一次模糊”之后，任务栏若以清晰截图
-    /// 叠回原位，观感与展开前完全一致、也没有拼接痕迹——这正是更多用户想要的样子；
-    /// 想彻底隐去任务栏的，在托盘里勾上“连任务栏一起模糊”即可，任务栏像素会参与同一次模糊。
+    /// v1.17.0：关闭所有动效。开启后图标重排、展开/收起、翻页都直接落位，
+    /// 不播任何过渡；拖动时的幽灵图标跟随属于拖拽反馈，不受此开关影响。
     /// </summary>
-    public bool BlurTaskbar { get; set; }
+    public bool DisableAnimations { get; set; }
 
     /// <summary>
     /// v1.8.0：卡片圆角缩放系数 0–1。1 = 标准圆角（60 DIP），0 = 直角。

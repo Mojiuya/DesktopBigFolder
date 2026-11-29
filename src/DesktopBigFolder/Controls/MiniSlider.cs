@@ -84,7 +84,7 @@ public sealed class MiniSlider : Grid
         Children.Add(_fill);
         Children.Add(_thumb);
 
-        _value = Math.Clamp(value, Minimum, Maximum);
+        _value = Quantize(value);
 
         SizeChanged += (_, _) => ApplyVisual();
         Loaded += (_, _) => ApplyVisual();
@@ -104,13 +104,20 @@ public sealed class MiniSlider : Grid
     public double Minimum { get; }
     public double Maximum { get; }
 
+    /// <summary>
+    /// 取值步长（v1.17.0）。0 = 连续；1 = 只出整数。
+    /// 菜单要求“所有滑块数值都是整数”，这里把量化做在控件内部：
+    /// 拖动时按步长取整，回调收到的也是整数，标签不会再出现 12.7 这种值。
+    /// </summary>
+    public double Step { get; set; }
+
     /// <summary>当前值。设置时立即刷新外观，但**不**触发 <see cref="ValueChanged"/>。</summary>
     public double Value
     {
         get => _value;
         set
         {
-            _value = Math.Clamp(double.IsFinite(value) ? value : Minimum, Minimum, Maximum);
+            _value = Quantize(double.IsFinite(value) ? value : Minimum);
             ApplyVisual();
         }
     }
@@ -119,6 +126,17 @@ public sealed class MiniSlider : Grid
     public event Action<double>? ValueChanged;
 
     private double Ratio => Maximum > Minimum ? (_value - Minimum) / (Maximum - Minimum) : 0;
+
+    /// <summary>按步长量化并夹在范围内；步长 0/负数视为连续。</summary>
+    private double Quantize(double value)
+    {
+        double clamped = Math.Clamp(value, Minimum, Maximum);
+        if (Step <= 0) return clamped;
+        double snapped = Minimum + Math.Round((clamped - Minimum) / Step) * Step;
+        // 浮点误差兜底：13.0000000001 这种值一律收敛到步长网格上。
+        snapped = Math.Round(snapped / Step) * Step;
+        return Math.Clamp(snapped, Minimum, Maximum);
+    }
 
     private void ApplyVisual()
     {
@@ -163,8 +181,9 @@ public sealed class MiniSlider : Grid
     {
         double usable = Math.Max(1, ActualWidth - ThumbSize);
         double ratio = Math.Clamp((x - ThumbSize / 2) / usable, 0, 1);
-        double value = Minimum + ratio * (Maximum - Minimum);
-        if (Math.Abs(value - _value) < 1e-6) return;
+        double raw = Minimum + ratio * (Maximum - Minimum);
+        double value = Quantize(raw);
+        if (Math.Abs(value - _value) < 1e-9) return;
         _value = value;
         ApplyVisual();
         ValueChanged?.Invoke(value);

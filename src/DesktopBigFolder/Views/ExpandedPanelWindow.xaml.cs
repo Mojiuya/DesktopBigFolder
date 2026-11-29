@@ -52,7 +52,7 @@ public partial class ExpandedPanelWindow : Window
     private double _blurRadius = AppearanceLimits.DefaultPanelBlurRadius;
 
     /// <summary>v1.8.0：是否连任务栏一起模糊（v1.8.1 起：false = 任务栏保持清晰，以原始截图叠回原位）。</summary>
-    private bool _blurTaskbar;
+
 
     /// <summary>v1.12.1：本次展开的“清晰底图”是否已用完并释放（只在展开首帧需要）。</summary>
     private bool _sharpConsumed;
@@ -199,11 +199,9 @@ public partial class ExpandedPanelWindow : Window
     /// 打开展开视图。
     /// </summary>
     /// <param name="display">卡片所在显示器的几何（整屏/工作区/DPI/刷新率）。</param>
-    /// <param name="blurRadius">背景高斯模糊半径（DIP），0 表示不模糊。</param>
-    /// <param name="blurTaskbar">是否连任务栏一起模糊（false 时任务栏以原始截图叠回原位、保持清晰）。</param>
+    /// <param name="blurRadius">背景模糊数值（DIP），0 表示不模糊（清晰壁纸）。</param>
     internal void ShowFor(BigFolderModel folder, ShellIconService icons, DisplayGeometry display,
-        Rect? cardBounds = null, double blurRadius = AppearanceLimits.DefaultPanelBlurRadius,
-        bool blurTaskbar = false)
+        Rect? cardBounds = null, double blurRadius = AppearanceLimits.DefaultPanelBlurRadius)
     {
         // 上一次收起动画还没播完时先复位，避免它的完成回调把刚打开的视图又隐藏掉。
         if (_closing)
@@ -217,7 +215,6 @@ public partial class ExpandedPanelWindow : Window
         _display = display ?? DisplayGeometry.Primary;
         _cardBounds = cardBounds is { Width: > 0, Height: > 0 } bounds ? bounds : Rect.Empty;
         _blurRadius = AppearanceLimits.ClampBlurRadius(blurRadius);
-        _blurTaskbar = blurTaskbar;
 
         TitleText.Text = folder.DisplayTitle;
 
@@ -258,7 +255,19 @@ public partial class ExpandedPanelWindow : Window
             PrepareOpenState();
             Opacity = 1;
             Show();
-            PlayOpenAnimation();
+            // v1.17.0：关闭所有动效时直接落到最终态（与 ResetVisualState 同一套复位逻辑），
+            // 并立刻释放“清晰底图”——没有淡入过程就用不上它，留着只是一张整屏位图。
+            if (MotionProfile.Enabled)
+            {
+                PlayOpenAnimation();
+            }
+            else
+            {
+                ResetVisualState();
+                _sharpConsumed = true;
+                BackdropSharp.Visibility = Visibility.Collapsed;
+                BackdropSharp.Source = null;
+            }
             // 打开后记录一次真实几何：全屏视图依赖“窗口 = 屏幕/工作区”，
             // 多显示器/DPI 场景下这条日志是排查定位问题的第一手依据。
             Dispatcher.BeginInvoke(new Action(() =>
@@ -271,7 +280,7 @@ public partial class ExpandedPanelWindow : Window
                                     $" 画布={SlotCanvas.ActualWidth:0}×{SlotCanvas.ActualHeight:0} " +
                                     $"网格={_layout.Columns}×{_layout.Rows} 单元={_layout.CellWidth:0}×{_layout.CellHeight:0}" +
                                     $" 模糊={(_blurRadius > BackdropService.BlurThreshold ? $"{_blurRadius:0.#}dip" : "关闭")}" +
-                                    $" 任务栏={(_blurTaskbar ? "一并模糊" : "保持清晰")}" +
+
                                     $" 帧率={FrameRateService.Fps}Hz");
                 }
                 catch (Exception ex)
@@ -320,7 +329,7 @@ public partial class ExpandedPanelWindow : Window
     private void PrepareBackdrop(bool reuseCache = false)
     {
         bool needsBlur = BackdropService.NeedsBlur(_blurRadius);
-        var backdrop = BackdropService.Create(_blurRadius, _display, _blurTaskbar, reuseCache);
+        var backdrop = BackdropService.Create(_blurRadius, _display, reuseCache);
 
         if (backdrop.Image is not null)
         {
@@ -358,28 +367,6 @@ public partial class ExpandedPanelWindow : Window
             _sharpConsumed = true;
         }
 
-        ApplyTaskbarOverlay(backdrop);
-    }
-
-    /// <summary>
-    /// v1.8.1：任务栏不参与模糊时，把它展开前的截图 1:1 叠回屏幕上原本的位置。
-    /// 叠的是像素而不是窗口，所以不会被任务栏自己抢焦点，也不会出现第二条边界。
-    /// </summary>
-    private void ApplyTaskbarOverlay(BackdropService.BackdropResult backdrop)
-    {
-        TaskbarImage.Source = null;
-        TaskbarImage.Visibility = Visibility.Collapsed;
-        if (backdrop.Taskbar is null) return;
-
-        var rect = backdrop.TaskbarRect;
-        if (rect.Width < 1 || rect.Height < 1) return;
-
-        Canvas.SetLeft(TaskbarImage, rect.X);
-        Canvas.SetTop(TaskbarImage, rect.Y);
-        TaskbarImage.Width = rect.Width;
-        TaskbarImage.Height = rect.Height;
-        TaskbarImage.Source = backdrop.Taskbar;
-        TaskbarImage.Visibility = Visibility.Visible;
     }
 
     /// <summary>
@@ -400,11 +387,11 @@ public partial class ExpandedPanelWindow : Window
         PrepareBackdrop(reuseCache: true);
     }
 
-    public void ApplyBlurSettings(double radius, bool blurTaskbar)    {
+    public void ApplyBlurSettings(double radius)
+    {
         radius = Math.Clamp(radius, 0, AppearanceLimits.MaxPanelBlurRadius);
-        bool changed = Math.Abs(radius - _blurRadius) >= 0.01 || blurTaskbar != _blurTaskbar;
+        bool changed = Math.Abs(radius - _blurRadius) >= 0.01;
         _blurRadius = radius;
-        _blurTaskbar = blurTaskbar;
         if (changed && IsVisible) PrepareBackdrop(reuseCache: true);
     }
 
@@ -607,6 +594,8 @@ public partial class ExpandedPanelWindow : Window
 
     private void AnimatePageEnter(int direction)
     {
+        // v1.17.0：关闭动效时翻页直接切，不做位移与淡入。
+        if (!MotionProfile.Enabled) return;
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
         for (int i = 0; i < _tiles.Count; i++)
         {
@@ -898,6 +887,12 @@ public partial class ExpandedPanelWindow : Window
         // v1.16.2：收起时先关共享提示，避免提示框悬在正在缩回的图标上。
         Controls.HoverTip.Cancel();
         if (!IsVisible || _closing) return;
+        // v1.17.0：关闭所有动效时直接收起，不播飞回动画。
+        if (!MotionProfile.Enabled)
+        {
+            HidePanelInstant();
+            return;
+        }
         _closing = true;
         ResetDragState();
 

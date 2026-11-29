@@ -187,23 +187,4 @@ internal sealed record DisplayGeometry(Rect BoundsDip, Rect WorkAreaDip, double 
             return current;
         }
     }
-
-    /// <summary>
-    /// 任务栏在屏幕上的物理矩形；自动隐藏 / 找不到任务栏时返回 null。
-    /// </summary>
-    public static NativeMethods.RECT? TaskbarRectPhysical()
-    {
-        try
-        {
-            var taskbar = NativeMethods.FindWindow(NativeMethods.TaskbarClassName, null);
-            if (taskbar == IntPtr.Zero) return null;
-            if (!NativeMethods.GetWindowRect(taskbar, out var rect)) return null;
-            if (rect.Width < 16 || rect.Height < 16) return null;   // 自动隐藏时只剩一条细边
-            return rect;
-        }
-        catch
-        {
-            return null;
-        }
-    }
 }

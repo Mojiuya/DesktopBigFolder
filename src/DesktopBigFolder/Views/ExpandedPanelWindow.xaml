@@ -35,15 +35,6 @@
                Visibility="Collapsed"
                RenderOptions.BitmapScalingMode="HighQuality" />
 
-        <!-- 任务栏需要保持清晰时，把展开前的任务栏截图以 1:1 物理像素叠回原位；
-             它盖在模糊背景之上、暗色蒙版之下，观感与展开前一致。 -->
-        <Canvas x:Name="TaskbarLayer" IsHitTestVisible="False">
-            <Image x:Name="TaskbarImage"
-                   Stretch="Fill"
-                   Visibility="Collapsed"
-                   RenderOptions.BitmapScalingMode="HighQuality" />
-        </Canvas>
-
         <Rectangle x:Name="Scrim" Fill="#3A000000" />
 
         <Grid x:Name="ContentLayer">

@@ -50,6 +50,12 @@ public partial class BigFolderCard : UserControl
     /// <summary>v1.8.0：全局圆角缩放（0 = 直角，1 = 皮肤标准圆角），同样随调色板下发。</summary>
     private double _radiusScale = AppearanceLimits.MaxCornerRadiusScale;
 
+    /// <summary>
+    /// v1.17.0：卡片玻璃的壁纸模糊数值（0–30，0 = 关闭，退成纯色调玻璃）。
+    /// 滑块拖动时由 App 逐卡下发，只重建玻璃底面、不重建网格，避免拖动发滞。
+    /// </summary>
+    private double _backdropBlur = AppearanceLimits.DefaultPanelBlurRadius;
+
     private CardMetrics _metrics = CardMetrics.Calculate(3, 3, new Rect(0, 0, 1920, 1080), true);
 
     private Border? _resizeGrip;
@@ -214,6 +220,7 @@ public partial class BigFolderCard : UserControl
     {
         _palette = palette;
         _radiusScale = AppearanceLimits.ClampCornerScale(palette.CornerRadiusScale);
+        _backdropBlur = palette.BackdropBlur;
         CardBorder.Background = palette.Background;
         CardStroke.BorderBrush = palette.Border;
 
@@ -261,6 +268,17 @@ public partial class BigFolderCard : UserControl
     }
 
     /// <summary>
+    /// v1.17.0：滑块拖动时的轻量刷新——只换玻璃底面，不重建图标网格。
+    /// </summary>
+    public void SetBackdropBlur(double blur)
+    {
+        double clamped = AppearanceLimits.ClampBlurRadius(blur);
+        if (Math.Abs(clamped - _backdropBlur) < 1e-6) return;
+        _backdropBlur = clamped;
+        RefreshGlassBackdrop();
+    }
+
+    /// <summary>
     /// 刷新玻璃的模糊底：取全屏共享的壁纸瓦片（约 1/8 缩略 + 两次模糊），
     /// 按卡片在屏幕上的位置裁出自己那一块。
     ///
@@ -272,9 +290,10 @@ public partial class BigFolderCard : UserControl
     {
         if (_folder is null || Glass.Visibility != Visibility.Visible) return;
 
-        if (GlassBackdropService.Get() is not { } tile)
+        // v1.17.0：模糊数值 0 = 关闭模糊，卡片退成纯色调玻璃（不铺壁纸模糊底）。
+        if (GlassBackdropService.Get(_backdropBlur) is not { } tile)
         {
-            // 纯色桌面 / 壁纸读取失败：只留色调层，玻璃仍然成立。
+            // 纯色桌面 / 壁纸读取失败 / 用户关闭模糊：只留色调层，玻璃仍然成立。
             Glass.Backdrop = null;
             return;
         }
@@ -610,6 +629,8 @@ public partial class BigFolderCard : UserControl
     /// </summary>
     private static void AnimateTileSlide(UIElement element, Vector delta)
     {
+        // v1.17.0：关闭所有动效时，重排直接落位。
+        if (!MotionProfile.Enabled) return;
         var transform = new TranslateTransform(delta.X, delta.Y);
         element.RenderTransform = transform;
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };

@@ -25,11 +25,16 @@ internal static class UiText
     public const string HideAll = "隐藏所有大文件夹";
 
     public const string CornerRadius = "大文件夹圆角";
-    public const string PanelBlurRadius = "高斯模糊半径";
-    public const string BlurTaskbar = "连任务栏一起模糊";
-    public const string BackdropMenu = "大文件夹展开背景";
+
+    /// <summary>v1.17.0：一级菜单项，同时控制卡片磨砂与展开背景模糊（0–30，0 = 关闭模糊）。</summary>
+    public const string PanelBlurRadius = "大文件夹模糊数值";
+
+    /// <summary>v1.17.0：形状行的标签（以前是“图标遮罩”子菜单）。</summary>
+    public const string IconShape = "图标形状";
     public const string ThemeMenu = "大文件夹主题";
-    public const string IconMaskMenu = "图标遮罩";
+
+    /// <summary>v1.17.0：关闭所有动效。</summary>
+    public const string DisableAnimations = "关闭所有动效";
     public const string NameSizeMenu = "大文件夹名称大小";
     public const string NameFontMenu = "大文件夹名称字体";
     public const string NameBackgroundOpacity = "大文件夹名称背景透明度";

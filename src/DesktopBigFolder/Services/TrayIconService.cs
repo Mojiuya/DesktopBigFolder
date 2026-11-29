@@ -36,11 +36,11 @@ internal sealed class TrayMenuState
 
     public bool ShowShadow { get; init; } = true;
 
-    /// <summary>v1.8.0：展开背景高斯模糊半径（DIP，0–30）。</summary>
+    /// <summary>v1.17.0：模糊数值（DIP，0–30 整数），同时作用于卡片磨砂与展开背景；0 = 关闭。</summary>
     public double PanelBlurRadius { get; init; } = AppearanceLimits.DefaultPanelBlurRadius;
 
-    /// <summary>展开时是否连任务栏一起模糊（false = 任务栏以清晰截图叠回原位）。</summary>
-    public bool BlurTaskbar { get; init; }
+    /// <summary>v1.17.0：是否关闭所有动效。</summary>
+    public bool DisableAnimations { get; init; }
 
     /// <summary>v1.8.0：全局圆角缩放（0–1），滑块按标准圆角换算成像素显示。</summary>
     public double CornerRadiusScale { get; init; } = AppearanceLimits.MaxCornerRadiusScale;
@@ -114,7 +114,7 @@ internal sealed class TrayIconService : IDisposable
     public event Action<double>? NameBackgroundOpacityRequested;
     public event Action<double>? PanelBlurRadiusRequested;
     public event Action<double>? CornerRadiusScaleRequested;
-    public event Action? ToggleBlurTaskbarRequested;
+    public event Action? ToggleAnimationsRequested;
     public event Action? ToggleShadowRequested;
     public event Action? ToggleStartupRequested;
     public event Action? ToggleLaunchToastRequested;
@@ -570,22 +570,31 @@ internal sealed class TrayIconService : IDisposable
         shadow.Click += (_, _) => InvokeMenuCommand(UiText.FolderShadow, () => ToggleShadowRequested?.Invoke());
         menu.Items.Add(shadow);
 
-        // 功能 7：名字黑色背景透明度（0–100%，无级）。
-        menu.Items.Add(BuildNameBackgroundMenu(state));
+        // v1.17.0：分割线把“文字相关”与“形状 + 数值”两组分开。
+        menu.Items.Add(new Separator());
 
         // v1.9.0（需求 3）：四种主题。皮肤已移除，只剩这一套“大文件夹”外观。
         menu.Items.Add(BuildThemeMenu(state));
 
-        // v1.9.0（需求 9）：图标遮罩。
-        menu.Items.Add(BuildIconMaskMenu(state));
-
-        // v1.8.0：全局圆角弧度（最大值 = 标准圆角 60 DIP，可拖到 0 = 直角）。
-        menu.Items.Add(BuildCornerRadiusMenu(state));
-
-        // v1.8.0：展开背景的高斯模糊半径 + 是否连任务栏一起模糊。
-        menu.Items.Add(BuildBackdropMenu(state));
-
+        // v1.17.0：图标形状与三个滑块归为同一组（需求 6），组前后各一条分割线。
         menu.Items.Add(new Separator());
+        menu.Items.Add(BuildIconShapeItem(state));
+        menu.Items.Add(BuildNameBackgroundMenu(state));
+        menu.Items.Add(BuildCornerRadiusMenu(state));
+        menu.Items.Add(BuildBlurMenu(state));
+        menu.Items.Add(new Separator());
+
+        // v1.17.0：关闭所有动效（排在其他整体开关之前）。
+        var motion = new MenuItem
+        {
+            Header = UiText.DisableAnimations,
+            IsCheckable = true,
+            IsChecked = state.DisableAnimations
+        };
+        MenuSwitch.SetIsSwitch(motion, true);
+        motion.Click += (_, _) => InvokeMenuCommand(UiText.DisableAnimations,
+            () => ToggleAnimationsRequested?.Invoke());
+        menu.Items.Add(motion);
 
         // 需求：文案固定为“隐藏所有大文件夹”，开关开 = 已隐藏，关 = 全部显示。
         var hideAll = new MenuItem
@@ -678,48 +687,32 @@ internal sealed class TrayIconService : IDisposable
     }
 
     /// <summary>
-    /// v1.9.0（需求 9）：图标遮罩。
+    /// v1.17.0：图标形状改成**内联一行**（不再是子菜单），并入「形状 + 数值」组。
     ///
-    /// 参考图里是“一行 5 个形状”的可视化选择，这里照做：每个形状直接画成 Path，
-    /// 选中的那个加底色 + 强调色描边。形状几何来自 <see cref="IconMaskGeometry"/>，
-    /// 与卡片里实际裁剪用的是同一份代码，所见即所得。
+    /// 6 个格子：五个遮罩形状 + “无”。“无”不再是一行文字，而是常见的「⊘」图标
+    /// （描边圆圈 + 斜杠），和其他形状排在一起，选中的那个有底色 + 强调色。
     /// </summary>
-    private MenuItem BuildIconMaskMenu(TrayMenuState state)
+    private MenuItem BuildIconShapeItem(TrayMenuState state)
     {
-        var parent = new MenuItem { Header = UiText.IconMaskMenu, StaysOpenOnClick = true };
-        MenuValue.SetValue(parent, IconMaskGeometry.DisplayName(state.IconMask));
+        // 标签只写形状名，保证一行放得下（完整说明在按钮的 ToolTip 里）。
+        var current = state.IconMask == IconMask.None
+            ? "无"
+            : IconMaskGeometry.DisplayName(state.IconMask);
 
-        var label = new TextBlock { Text = "图标形状" };
+        var label = new TextBlock { Text = $"{UiText.IconShape}：{current}" };
         label.SetResourceReference(TextBlock.StyleProperty, "MenuLabelStyle");
 
         var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 2) };
+        row.Children.Add(BuildMaskOption(state, IconMask.None));
         foreach (var shape in IconMaskGeometry.Shapes)
-        {
             row.Children.Add(BuildMaskOption(state, shape));
-        }
 
-        var column = new StackPanel { Width = 240, Margin = new Thickness(2, 2, 2, 2) };
+        var column = new StackPanel { Width = 272, Margin = new Thickness(2, 2, 2, 2) };
         column.Children.Add(label);
         column.Children.Add(row);
 
-        // “无”单独放一行：默认状态就是它，图标保留原始轮廓。
-        var none = new MenuItem
-        {
-            Header = "无（保留原始图标）",
-            IsCheckable = true,
-            IsChecked = state.IconMask == IconMask.None
-        };
-        none.Click += (_, _) => InvokeMenuCommand("图标遮罩 无", () => IconMaskRequested?.Invoke(IconMask.None));
-
-        parent.Header = column;
-        parent.Items.Add(none);
-        var hint = new MenuItem
-        {
-            Header = "遮罩只改变图标的显示形状，不改动文件本身",
-            IsEnabled = false
-        };
-        parent.Items.Add(hint);
-        return parent;
+        var item = new MenuItem { Header = column, StaysOpenOnClick = true };
+        return item;
     }
 
     /// <summary>单个形状按钮：34×34 的圆角方块里画一个 24 的遮罩形状。</summary>
@@ -738,20 +731,42 @@ internal sealed class TrayIconService : IDisposable
         };
         host.SetResourceReference(Border.BackgroundProperty, selected ? "MenuHoverStrongBrush" : "MenuHoverBrush");
 
-        var geometry = IconMaskGeometry.Build(shape, 24);
-        var path = new System.Windows.Shapes.Path
+        // “无”不是遮罩形状，没有可填充的几何：画一个常见的水印/禁止符号（圆圈 + 斜杠）。
+        var color = selected
+            ? ThemeService.MenuAccentBrush()
+            : (Application.Current?.TryFindResource("TextPrimaryBrush") as Brush ?? Brushes.Black);
+        System.Windows.Shapes.Path path;
+        if (shape == IconMask.None)
         {
-            Data = geometry,
-            Width = 24,
-            Height = 24,
-            Stretch = Stretch.Fill,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            // 选中的形状用强调色（见 AccentBrush 的“不透明 + 对比度”保护），其余用主文字色。
-            Fill = selected
-                ? ThemeService.MenuAccentBrush()
-                : (Application.Current?.TryFindResource("TextPrimaryBrush") as Brush ?? Brushes.Black)
-        };
+            path = new System.Windows.Shapes.Path
+            {
+                Data = BuildNoneGlyph(24),
+                Width = 24,
+                Height = 24,
+                Stretch = Stretch.Fill,
+                Stroke = color,
+                StrokeThickness = 2,
+                Fill = Brushes.Transparent,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+        }
+        else
+        {
+            path = new System.Windows.Shapes.Path
+            {
+                Data = IconMaskGeometry.Build(shape, 24),
+                Width = 24,
+                Height = 24,
+                Stretch = Stretch.Fill,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                // 选中的形状用强调色（见 AccentBrush 的“不透明 + 对比度”保护），其余用主文字色。
+                Fill = color
+            };
+        }
         host.Child = path;
 
         host.MouseLeftButtonUp += (_, e) =>
@@ -761,6 +776,20 @@ internal sealed class TrayIconService : IDisposable
                 () => IconMaskRequested?.Invoke(shape));
         };
         return host;
+    }
+
+    /// <summary>「无」的图标：一个描边圆 + 一条 45° 斜杠（常见“禁止/无”符号）。</summary>
+    private static Geometry BuildNoneGlyph(double size)
+    {
+        double r = size / 2 - 1.2;
+        double d = r * 0.7071;
+        var circle = new EllipseGeometry(new Point(size / 2, size / 2), r, r);
+        var slash = new LineGeometry(
+            new Point(size / 2 - d, size / 2 + d),
+            new Point(size / 2 + d, size / 2 - d));
+        var group = new GeometryGroup { Children = { circle, slash } };
+        group.Freeze();
+        return group;
     }
 
     /// <summary>
@@ -820,9 +849,10 @@ internal sealed class TrayIconService : IDisposable
         // v1.9.0：换成自绘滑块（参考图样式：圆角轨道 + 强调色已选段 + 白色圆形滑块）。
         // 不用 WPF Slider：菜单弹出层里 DynamicResource 与 ControlTemplate 部件都不稳定，
         // 实测会出现“已选段填充消失”，自绘图元没有这个问题。
-        var slider = new MiniSlider(0, 100, Math.Clamp(state.NameBackgroundOpacity, 0, 1) * 100)
+        var slider = new MiniSlider(0, 100, Math.Round(Math.Clamp(state.NameBackgroundOpacity, 0, 1) * 100))
         {
             Width = 220,
+            Step = 1,
             FillBrush = ThemeService.MenuAccentBrush(),
             TrackBrush = ThemeService.MenuTrackBrush()
         };
@@ -836,7 +866,7 @@ internal sealed class TrayIconService : IDisposable
         panel.Children.Add(slider);
         var hint = new TextBlock
         {
-            Text = "0% = 无背景，拖动即可无级调节",
+            Text = "0% = 无背景，按 1% 步进",
             FontSize = 10.5,
             Margin = new Thickness(2, 2, 2, 0)
         };
@@ -859,7 +889,8 @@ internal sealed class TrayIconService : IDisposable
     /// 拖动过程中通过回调即时生效，<c>StaysOpenOnClick</c> 保证拖滑块时菜单不关闭。
     /// </summary>
     private static MenuItem BuildSliderMenu(string header, string labelText, double min, double max,
-        double value, string hint, Action<double> onChanged)
+        double value, string hint, Action<double> onChanged, double step = 0,
+        Func<double, string>? format = null)
     {
         var item = new MenuItem
         {
@@ -879,12 +910,13 @@ internal sealed class TrayIconService : IDisposable
         var slider = new MiniSlider(min, max, value)
         {
             Width = 220,
+            Step = step,
             FillBrush = ThemeService.MenuAccentBrush(),
             TrackBrush = ThemeService.MenuTrackBrush()
         };
         slider.ValueChanged += v =>
         {
-            label.Text = FormatSliderLabel(header, v, max);
+            label.Text = $"{header}：{(format?.Invoke(v) ?? $"{v:0}")} / {max:0}";
             onChanged(v);
         };
 
@@ -904,10 +936,6 @@ internal sealed class TrayIconService : IDisposable
         return item;
     }
 
-    /// <summary>滑块标签：整数（模糊半径/圆角）保持一位小数，避免拖动时出现一长串浮点。</summary>
-    private static string FormatSliderLabel(string header, double value, double max)
-        => $"{header}：{value:0.#} / {max:0.#}";
-
     /// <summary>v1.8.0：卡片圆角弧度滑块（0 = 直角，最大值 = 当前皮肤的标准圆角）。</summary>
     private MenuItem BuildCornerRadiusMenu(TrayMenuState state)
     {
@@ -915,47 +943,35 @@ internal sealed class TrayIconService : IDisposable
         double scale = AppearanceLimits.ClampCornerScale(state.CornerRadiusScale);
         return BuildSliderMenu(
             UiText.CornerRadius,
-            $"{UiText.CornerRadius}：{max * scale:0.#} / {max:0.#} px",
+            $"{UiText.CornerRadius}：{max * scale:0} / {max:0} px",
             0,
             max,
-            max * scale,
-            "拖到 0 即直角；最大值是标准圆角 60 px",
-            value => CornerRadiusScaleRequested?.Invoke(max <= 0.1 ? 0 : value / max));
+            Math.Round(max * scale),
+            "拖到 0 即直角；最大值是标准圆角 60 px（整数）",
+            value => CornerRadiusScaleRequested?.Invoke(max <= 0.1 ? 0 : value / max),
+            step: 1);
     }
 
-    /// <summary>v1.8.0：展开背景设置（模糊半径滑块 + 是否模糊任务栏）。</summary>
-    private MenuItem BuildBackdropMenu(TrayMenuState state)
+    /// <summary>
+    /// v1.17.0：模糊数值（一级菜单项，0–30 整数）。
+    /// 同时作用于卡片磨砂与展开背景；0 = 关闭模糊（卡片纯色玻璃、展开背景清晰壁纸）。
+    /// </summary>
+    private MenuItem BuildBlurMenu(TrayMenuState state)
     {
-        var parent = new MenuItem { Header = UiText.BackdropMenu, StaysOpenOnClick = true };
-        // v1.13.0：0 不是“最轻的模糊”，而是**关闭模糊**（背景改为清晰的壁纸原图）。
-        // 菜单上直接写“关闭”，避免用户以为拖到 0 还有一点点糊。
-        bool blurOff = state.PanelBlurRadius <= BackdropService.BlurThreshold;
-        MenuValue.SetValue(parent, blurOff ? "关闭" : $"{state.PanelBlurRadius:0.#} px");
-        parent.Items.Add(BuildSliderMenu(
+        bool off = state.PanelBlurRadius <= BackdropService.BlurThreshold;
+        string label = $"{UiText.PanelBlurRadius}：" +
+                       $"{(off ? "关闭" : $"{state.PanelBlurRadius:0}")} / {AppearanceLimits.MaxPanelBlurRadius:0}";
+        return BuildSliderMenu(
             UiText.PanelBlurRadius,
-            $"{UiText.PanelBlurRadius}：{(blurOff ? "关闭" : $"{state.PanelBlurRadius:0.#} px")} / {AppearanceLimits.MaxPanelBlurRadius:0}",
+            label,
             0,
             AppearanceLimits.MaxPanelBlurRadius,
             state.PanelBlurRadius,
-            "0 = 关闭模糊（清晰壁纸）；拖动即时生效",
-            value => PanelBlurRadiusRequested?.Invoke(value)));
-
-        var taskbar = new MenuItem
-        {
-            Header = UiText.BlurTaskbar,
-            IsCheckable = true,
-            IsChecked = state.BlurTaskbar
-        };
-        MenuSwitch.SetIsSwitch(taskbar, true);
-        taskbar.Click += (_, _) => InvokeMenuCommand("展开背景 模糊任务栏",
-            () => ToggleBlurTaskbarRequested?.Invoke(), closeMenu: false);
-        parent.Items.Add(taskbar);
-        parent.Items.Add(new MenuItem
-        {
-            Header = blurOff ? "模糊为 0 时任务栏也保持清晰" : "不勾选：任务栏保持清晰",
-            IsEnabled = false
-        });
-        return parent;
+            "0 = 关闭模糊；同时作用于大文件夹与展开背景，拖动即时生效",
+            value => PanelBlurRadiusRequested?.Invoke(value),
+            step: 1,
+            // 0 不是“最轻的模糊”，而是彻底关闭——标签直接写“关闭”更清楚。
+            format: v => v <= 0.5 ? "关闭" : $"{v:0}");
     }
 
     public void Dispose()

@@ -743,15 +743,16 @@ internal static class SelfTestRunner
             var maskConfig = new AppConfig { SchemaVersion = 7, IconMask = (IconMask)42 };
             ConfigService.Normalize(maskConfig);
             Check("v12.2 遮罩越界回落“无”", maskConfig.IconMask == IconMask.None);
-            Check("v12.3 配置结构版本为 10", new AppConfig().SchemaVersion == 10);
+            Check("v17 配置结构版本为 11", new AppConfig().SchemaVersion == 11);
 
             // v1.15.3：schema 10 新增 StorageMode；旧配置（schema 9）读入后应默认 Vault，
             // 枚举越界值也要回落，避免未来手改配置把程序带进未定义状态。
             Check("v15.3 默认存储模型为 Vault", new AppConfig().StorageMode == StorageModel.Vault);
             var legacyStorage = new AppConfig { SchemaVersion = 9 };
             ConfigService.Normalize(legacyStorage);
-            Check("v15.3 旧配置读入后 StorageMode=Vault 且 schema 升到 10",
-                legacyStorage.StorageMode == StorageModel.Vault && legacyStorage.SchemaVersion == 10,
+            Check("v15.3 旧配置读入后 StorageMode=Vault 且 schema 升到最新",
+                legacyStorage.StorageMode == StorageModel.Vault &&
+                legacyStorage.SchemaVersion == new AppConfig().SchemaVersion,
                 $"mode={legacyStorage.StorageMode} schema={legacyStorage.SchemaVersion}");
             var badStorage = new AppConfig { StorageMode = (StorageModel)9 };
             ConfigService.Normalize(badStorage);
@@ -834,13 +835,26 @@ internal static class SelfTestRunner
             var clampedLeft = HoverTip.PlaceTip(new Rect(-40, 300, 88, 56), tipSize, tipBounds);
             Check("v16.2 贴左边缘时夹回屏幕内", Math.Abs(clampedLeft.X) < 0.01, clampedLeft.ToString());
 
+            // ---- v17：滑块只出整数 ----
+            var intSlider = new MiniSlider(0, 30, 0) { Step = 1 };
+            intSlider.Value = 12.7;
+            Check("v17 滑块按整数步进取值", Math.Abs(intSlider.Value - 13) < 1e-6, $"{intSlider.Value}");
+            intSlider.Value = -4;
+            Check("v17 滑块下限夹到 0", Math.Abs(intSlider.Value) < 1e-6);
+            intSlider.Value = 99;
+            Check("v17 滑块上限夹到 30", Math.Abs(intSlider.Value - 30) < 1e-6);
+            var freeSlider = new MiniSlider(0, 1, 0);
+            freeSlider.Value = 0.37;
+            Check("v17 未设步长时保持连续（透明度内部 0–1）", Math.Abs(freeSlider.Value - 0.37) < 1e-6,
+                $"{freeSlider.Value}");
+
             // ---- v12.3：界面用语统一（只叫“大文件夹”）----
             var uiTexts = new[]
             {
                 UiText.Product, UiText.NewFolder, UiText.ShowFolderName, UiText.ShowItemNames,
                 UiText.LockAll, UiText.FolderShadow, UiText.HideAll,
-                UiText.CornerRadius, UiText.PanelBlurRadius, UiText.BlurTaskbar,
-                UiText.BackdropMenu, UiText.ThemeMenu, UiText.IconMaskMenu, UiText.NameSizeMenu,
+                UiText.CornerRadius, UiText.PanelBlurRadius, UiText.IconShape,
+                UiText.ThemeMenu, UiText.DisableAnimations, UiText.NameSizeMenu,
                 UiText.NameFontMenu, UiText.NameBackgroundOpacity, UiText.DeleteTitle,
                 UiText.RemoveItem, UiText.DeleteConfirm("演示")
             };
@@ -1012,35 +1026,21 @@ internal static class SelfTestRunner
             Check("v13 模糊路径仍是半分辨率（省内存）",
                 BackdropService.WorkSize(new System.Windows.Rect(0, 0, 1920, 1080), 1.5).Width == 1280);
 
-            // 任务栏物理矩形 → 相对整屏的 DIP，并校验它确实停靠在屏幕边上。
-            var fullScreen = new System.Windows.Rect(0, 0, 1920, 1080);
-            var bottomBar = BackdropService.TaskbarRectDip(
-                new Native.NativeMethods.RECT { Left = 0, Top = 1032, Right = 1920, Bottom = 1080 }, fullScreen, 1.0);
-            Check("v12.1 底部任务栏映射为 48 DIP 高",
-                Math.Abs(bottomBar.Top - 1032) < 0.01 && Math.Abs(bottomBar.Height - 48) < 0.01 &&
-                Math.Abs(bottomBar.Width - 1920) < 0.01,
-                $"{bottomBar}");
-            var bottomBar150 = BackdropService.TaskbarRectDip(
-                new Native.NativeMethods.RECT { Left = 0, Top = 1548, Right = 2880, Bottom = 1620 }, fullScreen, 1.5);
-            Check("v12.1 150% 缩放下任务栏位置/高度一致",
-                Math.Abs(bottomBar150.Top - 1032) < 0.01 && Math.Abs(bottomBar150.Height - 48) < 0.01,
-                $"{bottomBar150}");
-            var stray = BackdropService.TaskbarRectDip(
-                new Native.NativeMethods.RECT { Left = 100, Top = 400, Right = 1820, Bottom = 448 }, fullScreen, 1.0);
-            Check("v12.1 不贴边的矩形不当作任务栏", stray.IsEmpty, $"{stray}");
-            var otherScreen = BackdropService.TaskbarRectDip(
-                new Native.NativeMethods.RECT { Left = 1920, Top = 1032, Right = 3840, Bottom = 1080 }, fullScreen, 1.0);
-            Check("v12.1 另一块屏的任务栏被排除（不错位）", otherScreen.IsEmpty, $"{otherScreen}");
-
-            // 配置迁移：v5 → v6 一次性把“模糊任务栏”改回清晰（旧值是 v1.8.0 的默认值，不是用户选择）。
-            var legacy = new AppConfig { SchemaVersion = 5, BlurTaskbar = true };
-            ConfigService.Normalize(legacy);
-            Check("v12.1 旧配置升级后任务栏回到“保持清晰”",
-                legacy.SchemaVersion >= 6 && !legacy.BlurTaskbar,
-                $"schema={legacy.SchemaVersion}");
-            var kept = new AppConfig { SchemaVersion = 6, BlurTaskbar = true };
-            ConfigService.Normalize(kept);
-            Check("v12.1 新配置不覆盖用户的选择", kept.BlurTaskbar);
+            // ---- v17：任务栏拼接已彻底移除（背景只由壁纸生成）----
+            Check("v17 背景服务不再有任务栏截图/映射入口",
+                typeof(BackdropService).GetMethod("TaskbarRectDip", System.Reflection.BindingFlags.Public |
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static) is null &&
+                typeof(BackdropService).GetMethod("EnsureTaskbarShot", System.Reflection.BindingFlags.NonPublic |
+                    System.Reflection.BindingFlags.Static) is null);
+            Check("v17 配置里不再有 BlurTaskbar 字段",
+                typeof(AppConfig).GetProperty("BlurTaskbar") is null);
+            var schemaEleven = new AppConfig { SchemaVersion = 10 };
+            ConfigService.Normalize(schemaEleven);
+            Check("v17 旧配置升级到 schema 11，动效默认开",
+                schemaEleven.SchemaVersion == 11 && !schemaEleven.DisableAnimations);
+            Check("v17 动效开关可关闭并可恢复",
+                MotionProfile.SetEnabled(false) && !MotionProfile.Enabled &&
+                MotionProfile.SetEnabled(true) && MotionProfile.Enabled);
 
             Check("v12 模糊半径钳制在 0–30",
                 Math.Abs(AppearanceLimits.ClampBlurRadius(-5)) < 0.001 &&
@@ -1216,7 +1216,9 @@ internal static class SelfTestRunner
             Check("v12.5 隐藏开关文案固定", UiText.HideAll == "隐藏所有大文件夹", UiText.HideAll);
             Check("v12.5 名称大小文案", UiText.NameSizeMenu == "大文件夹名称大小", UiText.NameSizeMenu);
             Check("v12.5 名称字体文案", UiText.NameFontMenu == "大文件夹名称字体", UiText.NameFontMenu);
-            Check("v12.5 展开背景文案", UiText.BackdropMenu == "大文件夹展开背景", UiText.BackdropMenu);
+            Check("v17 模糊数值文案", UiText.PanelBlurRadius == "大文件夹模糊数值", UiText.PanelBlurRadius);
+            Check("v17 图标形状文案", UiText.IconShape == "图标形状", UiText.IconShape);
+            Check("v17 关闭所有动效文案", UiText.DisableAnimations == "关闭所有动效", UiText.DisableAnimations);
             Check("v12.5 壁纸校准可由宿主注入卡片矩形",
                 typeof(DesktopBigFolder.Services.BackdropService).GetProperty("CardsProvider") is not null);
 

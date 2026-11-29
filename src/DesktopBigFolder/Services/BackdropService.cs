@@ -1,6 +1,7 @@
 // 文件：src\DesktopBigFolder\Services\BackdropService.cs
-// 说明：为全屏沉浸展开视图合成“整屏画面”（壁纸 + 任务栏）并做一次高斯模糊。
-//       只读取当前桌面壁纸文件与任务栏那一块屏幕像素，不读取、不上传任何文件内容。
+// 说明：为全屏展开视图生成“整屏壁纸 → 一次高斯模糊”的背景位图。
+//       v1.17.0 起不再拼接任务栏：背景就是壁纸本身铺满整屏（含任务栏区域），
+//       因此展开后状态栏被同一张模糊壁纸覆盖，画面上不存在第二条边界。
 
 using System.IO;
 using System.Windows;
@@ -11,21 +12,12 @@ using DesktopBigFolder.Native;
 namespace DesktopBigFolder.Services;
 
 /// <summary>
-/// 展开视图的背景来源（v1.8.1：整屏一次合成、一次模糊）。
+/// 展开视图的背景来源（v1.17.0：纯全屏壁纸模糊）。
 ///
-/// v1.8.0 的做法是两个彼此独立的来源：
-///   ① 桌面 = 解码壁纸文件 → 在“半屏宽”的中间图上模糊 → 放大铺满；
-///   ② 任务栏 = BitBlt 抓 Shell_TrayWnd → 在 1:1 物理像素上模糊 → 贴回原位。
-/// 两段的**内容来源**与**采样比例**都不同，拼在屏幕上就是一条硬邦邦的分界线
-/// （桌面段是壁纸的模糊，任务栏段是任务栏的模糊，两侧颜色与细节密度都不一样）。
-///
-/// v1.8.1 改为一整张图：
-///   1. 在同一个坐标系里合成“整屏画面”：壁纸按 UniformToFill 铺满整屏，
-///      任务栏（需要时）按它在屏幕上的真实矩形叠上去；
-///   2. 只做**一次**高斯模糊；
-///   3. 结果作为一张位图交给 Image 铺满整屏——画面上不存在第二条边界。
-/// 任务栏需要保持清晰时，改为模糊后再把任务栏的原始截图叠回去（像素级 1:1），
-/// 于是背景是连续的模糊画面，任务栏则与展开前完全一致。
+/// 历史：v1.8.0 是「壁纸模糊 + 任务栏单独模糊」两段拼接，v1.8.1 改成整屏合成
+/// （壁纸 + 任务栏截图叠回原位）后只模糊一次。v1.17.0 按用户要求彻底去掉任务栏：
+/// 背景只用壁纸，按整屏比例铺满并从中心裁切，一次高斯模糊覆盖整个屏幕（含任务栏区域）。
+/// 好处是背景不再依赖任务栏抓屏（更快、更稳），也不存在“任务栏那块是清晰截图”的割裂感。
 /// </summary>
 internal static class BackdropService
 {
@@ -38,11 +30,8 @@ internal static class BackdropService
 
     /// <summary>
     /// v1.13.0：“不模糊”时的合成分辨率上限。
-    ///
     /// 模糊半径 &gt; 0 时半分辨率完全够用（糊过之后看不出像素）；
-    /// 但半径为 0 时半分辨率图被 Image 拉伸到整屏，本身就是一次双线性放大——
-    /// 用户把滑块拖到 0 想要的是**清晰壁纸**，看到的却是一张软掉的图。
-    /// 因此 0 半径改按物理分辨率合成，并放开上限到 4096。
+    /// 半径为 0 时半分辨率图被拉伸本身就是一次双线性放大，所以要按物理分辨率合成。
     /// </summary>
     private const int MaxSharpWidth = 4096;
 
@@ -63,64 +52,47 @@ internal static class BackdropService
     }
 
     // ---- 缓存 ----
-    // 展开视图一旦显示就盖住了整屏，再也抓不到“展开前”的像素；
-    // 而托盘滑块允许在视图打开期间改半径，所以把“抓一次 / 合成一次”与“模糊一次”拆开。
+    // 壁纸解码与“合成一次”的成本远高于一次高斯，展开期间可能反复改半径，
+    // 因此把「解码 / 合成」与「模糊」拆开缓存。
     private static Rect _cachedBounds = Rect.Empty;
     private static BitmapSource? _wallpaper;
     private static bool _wallpaperTried;
-    private static Frame? _framePlain;          // 只有壁纸（半分辨率，供模糊用）
-    private static Frame? _frameWithTaskbar;    // 壁纸 + 任务栏（半分辨率，供模糊用）
-    private static Frame? _frameSharpPlain;     // 只有壁纸（物理分辨率，半径 0 时用）
-    private static Frame? _frameSharpWithTaskbar;
-
-    private static BitmapSource? _taskbarShot;  // 任务栏原始截图（未模糊、1:1 物理像素）
-    private static Rect _taskbarRectDip = Rect.Empty;
-    private static bool _taskbarTried;
+    private static Frame? _framePlain;   // 半分辨率，供模糊用
+    private static Frame? _frameSharp;   // 物理分辨率，半径 0 时用
 
     // ---- v1.16.0：最终结果缓存 ----
-    // 以前每次展开都 ClearCache() 重算整屏模糊（解码壁纸 + 抓 Progman 配准 + 合成 + 高斯），
-    // 全部在 UI 线程，用户感受到的就是"每次点开都要卡一下"。
-    // 现在把「几何 + 半径 + 任务栏开关 + 壁纸代数」作为 key，命中就直接返回同一张冻结位图；
-    // 收起时只释放物理分辨率的中间帧（几十 MB），保留这张半分辨率结果（约 8 MB）。
-    private readonly record struct ResultKey(Rect Bounds, double Radius, bool BlurTaskbar, int WallpaperGen);
+    // 按「显示器几何 + 半径 + 壁纸代数」缓存最终位图；收起时只释放中间帧，保留结果（约 8 MB），
+    // 让下一次展开命中缓存（秒开）。
+    private readonly record struct ResultKey(Rect Bounds, double Radius, int WallpaperGen);
     private static ResultKey? _resultKey;
-    private static BackdropResult? _result;
+    private static BitmapSource? _result;
     private static int _wallpaperGen;
 
-    // v1.11.0：壁纸放置校准的平移量（DIP）。见 WallpaperAlignment 的说明——
-    // 系统对“填充”的排布不一定等于“居中裁切”，用一次配准把差值补上，
-    // 模糊层才会与真实壁纸严格对齐。
+    // v1.11.0：壁纸放置校准的平移量（DIP）。系统可能以“跨屏填充/居中”等模式放置壁纸，
+    // 只按 UniformToFill 预测会有几像素偏差，这里用桌面实际像素做一次配准。
     private static double _offsetX;
     private static double _offsetY;
     private static bool _calibrationTried;
-    private static DateTime _lastCalibrationUtc;
-
-    /// <summary>校准重试间隔：失败后至少隔这么久再试，避免每次刷新都抓屏。</summary>
-    private static readonly TimeSpan CalibrationRetryInterval = TimeSpan.FromSeconds(5);
+    private static DateTime _lastCalibrationUtc = default;
+    private static readonly TimeSpan CalibrationRetryInterval = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// v1.11.0：由宿主注入“当前所有卡片在屏幕上的矩形（DIP）”。
     /// 校准时用来排除卡片自身——卡片的纯色表面也是平滑区域，若不排除会把配准带偏。
-    /// 未注入（或返回空）时不做排除，适用于卡片尚未创建的场景。
     /// </summary>
     public static Func<IReadOnlyList<Rect>>? CardsProvider { get; set; }
 
-    /// <summary>展开视图的一套背景：整屏模糊图 +（可选）1:1 清晰任务栏。</summary>
-    internal sealed record BackdropResult(BitmapSource? Image, BitmapSource? Taskbar, Rect TaskbarRect);
+    /// <summary>展开视图的背景（v1.17.0 起只有一张整屏图）。</summary>
+    internal sealed record BackdropResult(BitmapSource? Image);
 
-    /// <summary>视图收起后清空缓存：下次展开重新解码壁纸、重新抓任务栏。</summary>
+    /// <summary>视图收起后清空缓存：下次展开重新解码壁纸、重新合成。</summary>
     public static void ClearCache()
     {
         _cachedBounds = Rect.Empty;
         _wallpaper = null;
         _wallpaperTried = false;
         _framePlain = null;
-        _frameWithTaskbar = null;
-        _frameSharpPlain = null;
-        _frameSharpWithTaskbar = null;
-        _taskbarShot = null;
-        _taskbarRectDip = Rect.Empty;
-        _taskbarTried = false;
+        _frameSharp = null;
         _offsetX = 0;
         _offsetY = 0;
         _calibrationTried = false;
@@ -133,36 +105,25 @@ internal static class BackdropService
 
     /// <summary>
     /// v1.16.0：收起视图时释放「大块中间帧」，但**保留最终模糊图**。
-    ///
-    /// 物理分辨率的合成帧（4K 下约 33 MB）和任务栏截图收起后不再需要，立即归还；
-    /// 半分辨率的最终图（约 8 MB）留着，下次展开直接命中，不再重算整条链路。
-    /// 这是"内存"与"每次点开都要等"之间的取舍——8 MB 换秒开。
+    /// 物理分辨率的合成帧（4K 下约 33 MB）收起后不再需要，立即归还；
+    /// 最终图（约 8 MB）留着，下次展开直接命中。
     /// </summary>
     public static void ReleaseFrames()
     {
         _framePlain = null;
-        _frameWithTaskbar = null;
-        _frameSharpPlain = null;
-        _frameSharpWithTaskbar = null;
-        _taskbarShot = null;
-        _taskbarRectDip = Rect.Empty;
-        _taskbarTried = false;
+        _frameSharp = null;
     }
 
     /// <summary>
     /// v1.10.0：壁纸变过（换图 / 幻灯片切换 / 动态壁纸换帧）后调用。
-    ///
-    /// 这里只清“由壁纸派生”的缓存：任务栏截图与显示器几何仍然有效，
-    /// 不用重新抓一遍屏幕——换壁纸时界面不该闪，也不该多花一次截图。
+    /// 只清“由壁纸派生”的缓存，显示器几何仍然有效。
     /// </summary>
     public static void InvalidateWallpaper()
     {
         _wallpaper = null;
         _wallpaperTried = false;
         _framePlain = null;
-        _frameWithTaskbar = null;
-        _frameSharpPlain = null;
-        _frameSharpWithTaskbar = null;
+        _frameSharp = null;
         _offsetX = 0;
         _offsetY = 0;
         _calibrationTried = false;
@@ -177,14 +138,13 @@ internal static class BackdropService
     /// v1.9.0：展开动画的“清晰底图”——与 <see cref="Create"/> 同一帧画面，但不做模糊。
     ///
     /// 为什么要它：展开时如果整层从全透明淡入，动画头几帧会露出**清晰桌面**，
-    /// 看起来就是“屏幕闪一下”。现在首帧就铺满这张清晰图，再让模糊层在它上面淡入，
-    /// 屏幕上永远不会出现“真实桌面”的瞬间。
+    /// 看起来就是“屏幕闪一下”。现在首帧就铺满这张清晰图，再让模糊层在它上面淡入。
     /// </summary>
     public static BitmapSource? CreateSharp(DisplayGeometry display)
     {
         try
         {
-            var frame = Compose(display, withTaskbar: false, sharp: false);
+            var frame = Compose(display, sharp: false);
             return frame is null ? null : Render(frame, 0);
         }
         catch (Exception ex)
@@ -195,82 +155,57 @@ internal static class BackdropService
     }
 
     /// <summary>
-    /// 生成展开背景。
+    /// 生成展开背景（整屏壁纸，一次模糊）。
     /// </summary>
-    /// <param name="blurRadiusDip">模糊半径（DIP）。0 = 不模糊。</param>
+    /// <param name="blurRadiusDip">模糊半径（DIP）。0 = 不模糊（清晰壁纸）。</param>
     /// <param name="display">本次展开所在显示器的几何（整屏 / 缩放）。</param>
-    /// <param name="blurTaskbar">true = 任务栏与桌面作为一张图一起模糊；false = 任务栏保持清晰。</param>
-    /// <param name="reuseCache">true = 复用展开时抓到的像素，只重做模糊（视图已盖住屏幕时用）。</param>
-    public static BackdropResult Create(double blurRadiusDip, DisplayGeometry display,
-        bool blurTaskbar, bool reuseCache)
+    /// <param name="reuseCache">兼容旧调用；实际是否复用由缓存 key 决定。</param>
+    public static BackdropResult Create(double blurRadiusDip, DisplayGeometry display, bool reuseCache)
     {
-        // v1.16.0：先查「最终结果缓存」。以前这里第一行是 `if (!reuseCache) ClearCache()`，
-        // 导致每次展开都重算整屏模糊；现在改成按 key 判断——壁纸、显示器几何、半径、
-        // 任务栏开关四者都没变时，直接复用上次那张冻结位图（0 ms）。
-        // reuseCache 参数保留只为兼容调用方，实际是否复用由 key 决定。
-        var key = NewResultKey(display, blurRadiusDip, blurTaskbar);
-        if (_resultKey == key && _result is { } cached) return cached;
+        var key = NewResultKey(display, blurRadiusDip);
+        if (_resultKey == key && _result is { } cached) return new BackdropResult(cached);
 
         try
         {
-            // v1.13.0：半径 0（或接近 0）= 关闭模糊。
-            // 此时不但不做高斯，还必须按**物理分辨率**合成，否则半分辨率图被拉伸，
-            // 用户看到的就是“关掉模糊还是糊的”。
+            // 半径 0（或接近 0）= 关闭模糊，按物理分辨率合成清晰壁纸。
             bool needsBlur = NeedsBlur(blurRadiusDip);
-            if (!needsBlur)
-            {
-                // 不模糊时任务栏就是“原样清晰的任务栏”，直接合成进同一张图，
-                // 不再额外叠一张截图（叠上去也是同样的像素，只会多占显存）。
-                var sharpFrame = Compose(display, withTaskbar: true, sharp: true);
-                var sharpImage = sharpFrame is null ? null : Render(sharpFrame, 0);
-                return Store(new BackdropResult(sharpImage, null, Rect.Empty), display, blurRadiusDip, blurTaskbar);
-            }
-
-            var frame = Compose(display, blurTaskbar, sharp: false);
-            var image = frame is null ? null : Render(frame, blurRadiusDip);
-
-            // 不模糊任务栏时，任务栏以原始截图叠在模糊背景之上：位置与图标都与展开前一致。
-            var taskbar = blurTaskbar ? null : EnsureTaskbarShot(display);
-            return Store(new BackdropResult(image, taskbar, taskbar is null ? Rect.Empty : _taskbarRectDip),
-                display, blurRadiusDip, blurTaskbar);
+            var frame = Compose(display, sharp: !needsBlur);
+            var image = frame is null ? null : Render(frame, needsBlur ? blurRadiusDip : 0);
+            return Store(image, display, blurRadiusDip);
         }
         catch (Exception ex)
         {
             LogService.Warn($"生成展开背景失败：{ex.GetType().Name}");
-            return new BackdropResult(null, null, Rect.Empty);
+            return new BackdropResult(null);
         }
     }
 
     /// <summary>
     /// v1.16.0：把算好的结果连同它的 key 一起记下来。
-    /// 注意 key 要在计算**之后**重算——<see cref="Compose"/> 发现显示器几何变化时会
-    /// 内部 <see cref="ClearCache"/>，那会让壁纸代数 +1；用旧代数存 key 会导致永远不命中。
+    /// key 要在计算**之后**重算——<see cref="Compose"/> 发现显示器几何变化时会内部
+    /// <see cref="ClearCache"/>，那会让壁纸代数 +1；用旧代数存 key 会导致永远不命中。
     /// </summary>
-    private static BackdropResult Store(BackdropResult result, DisplayGeometry display,
-        double blurRadiusDip, bool blurTaskbar)
+    private static BackdropResult Store(BitmapSource? image, DisplayGeometry display, double blurRadiusDip)
     {
-        _result = result;
-        _resultKey = NewResultKey(display, blurRadiusDip, blurTaskbar);
-        return result;
+        _result = image;
+        _resultKey = NewResultKey(display, blurRadiusDip);
+        return new BackdropResult(image);
     }
 
-    private static ResultKey NewResultKey(DisplayGeometry display, double blurRadiusDip, bool blurTaskbar)
-        => new(display.BoundsDip, Math.Round(blurRadiusDip, 1), blurTaskbar, _wallpaperGen);
+    private static ResultKey NewResultKey(DisplayGeometry display, double blurRadiusDip)
+        => new(display.BoundsDip, Math.Round(blurRadiusDip, 1), _wallpaperGen);
 
     /// <summary>
     /// v1.16.0：启动后空闲预热一次展开背景。
-    ///
-    /// 必须在 UI 线程调用——<c>EnsureCalibration</c> 会通过 <see cref="CardsProvider"/>
-    /// 读取卡片矩形（UI 对象），后台线程访问会抛跨线程异常。
-    /// 调用方应放在启动完成之后、用户尚未开始操作的时段（见 App 里的延迟调度）。
+    /// 必须在 UI 线程调用——校准会通过 <see cref="CardsProvider"/> 读取卡片矩形。
     /// </summary>
-    public static bool Prewarm(double blurRadiusDip, DisplayGeometry display, bool blurTaskbar)
+    public static bool Prewarm(double blurRadiusDip, DisplayGeometry display)
     {
-        if (_resultKey == NewResultKey(display, blurRadiusDip, blurTaskbar) && _result is not null)
+        if (_resultKey == NewResultKey(display, blurRadiusDip) && _result is not null)
             return true;
         try
         {
-            Create(blurRadiusDip, display, blurTaskbar, reuseCache: true);
+            Create(blurRadiusDip, display, reuseCache: true);
             return _result is not null;
         }
         catch (Exception ex)
@@ -284,7 +219,7 @@ internal static class BackdropService
     // 合成
     // ---------------------------------------------------------------------
 
-    private static Frame? Compose(DisplayGeometry display, bool withTaskbar, bool sharp)
+    private static Frame? Compose(DisplayGeometry display, bool sharp)
     {
         var bounds = display.BoundsDip;
         if (bounds.Width < 64 || bounds.Height < 64) return null;
@@ -299,28 +234,9 @@ internal static class BackdropService
         if (_wallpaper is null && !_wallpaperTried) EnsureWallpaper(display);
         EnsureCalibration(display);
 
-        // 模糊帧（半分辨率）与清晰帧（物理分辨率）是两套缓存：分辨率不同，不能互相复用。
-        if (sharp)
-        {
-            if (!withTaskbar) return _frameSharpPlain ??= BuildFrame(display, null, _offsetX, _offsetY, sharp: true);
-            if (_frameSharpWithTaskbar is not null) return _frameSharpWithTaskbar;
-
-            var sharpShot = EnsureTaskbarShot(display);
-            if (sharpShot is null)
-                return _frameSharpPlain ??= BuildFrame(display, null, _offsetX, _offsetY, sharp: true);
-
-            _frameSharpWithTaskbar = BuildFrame(display, (sharpShot, _taskbarRectDip), _offsetX, _offsetY, sharp: true);
-            return _frameSharpWithTaskbar;
-        }
-
-        if (!withTaskbar) return _framePlain ??= BuildFrame(display, null, _offsetX, _offsetY);
-        if (_frameWithTaskbar is not null) return _frameWithTaskbar;
-
-        var shot = EnsureTaskbarShot(display);
-        if (shot is null) return _framePlain ??= BuildFrame(display, null, _offsetX, _offsetY);
-
-        _frameWithTaskbar = BuildFrame(display, (shot, _taskbarRectDip), _offsetX, _offsetY);
-        return _frameWithTaskbar;
+        return sharp
+            ? _frameSharp ??= BuildFrame(display, _offsetX, _offsetY, sharp: true)
+            : _framePlain ??= BuildFrame(display, _offsetX, _offsetY);
     }
 
     /// <summary>
@@ -340,7 +256,8 @@ internal static class BackdropService
 
         try
         {
-            var probe = BuildFrame(display, null, 0, 0);
+            var probe = BuildFrame(display, 0, 0, sharp: false);
+            if (probe is null) return;
             var actual = TryCaptureDesktop(display, out int capturedWidth, out int capturedHeight);
             if (actual is null) return;
 
@@ -378,9 +295,9 @@ internal static class BackdropService
             _calibrationTried = reliable;
             if (reliable)
             {
-                // 校准改变了合成位置：清掉已生成的帧与按半径缓存的模糊图，下次重新合成。
+                // 校准改变了合成位置：清掉已生成的帧，下次重新合成。
                 _framePlain = null;
-                _frameWithTaskbar = null;
+                _frameSharp = null;
                 LogService.Info($"壁纸校准：probe={probe.Width}×{probe.Height}, actual={capturedWidth}×{capturedHeight}, " +
                                 $"像素偏移=({dx},{dy}), DIP=({dip.X:0.#},{dip.Y:0.#})");
             }
@@ -393,8 +310,10 @@ internal static class BackdropService
 
     /// <summary>
     /// v1.11.0：抓“真实桌面”的像素（Progman 的 PrintWindow：壁纸 + 桌面图标，不含其它窗口），
-    /// 作为校准基准。先打印到 Progman 全尺寸位图，再用 BitBlt 裁出本显示器那一块——
-    /// 这样多显示器时也能取到正确区域。
+    /// 作为校准基准。先打印到 Progman 全尺寸位图，再用 BitBlt 裁出本显示器那一块。
+    ///
+    /// 注意：这里抓屏**只用于校准**（比对壁纸摆放位置），不参与背景合成，
+    /// 因此展开视图不会再出现桌面图标或任务栏的内容。
     /// </summary>
     private static byte[]? TryCaptureDesktop(DisplayGeometry display, out int width, out int height)
     {
@@ -465,8 +384,7 @@ internal static class BackdropService
                 // 回退：直接抓屏幕对应区域。会含桌面图标与其它窗口，但配准只取“平滑点”，
                 // 且 Estimate 带“改善不显著就不动”的门槛，最坏也只是保持默认对齐。
                 LogService.Warn($"壁纸校准：PrintWindow 结果无效（ret={printed}, lines={lines}, " +
-                                $"progman=0x{progman:X}, rect={windowRect.Left},{windowRect.Top},{windowRect.Width}x{windowRect.Height}, " +
-                                $"首个像素=B{buffer[0]},G{buffer[1]},R{buffer[2]}），改用屏幕抓取。");
+                                $"progman=0x{progman:X}），改用屏幕抓取。");
                 return ScreenCapture.CaptureBgra(
                     (int)Math.Round(display.BoundsDip.X * scale),
                     (int)Math.Round(display.BoundsDip.Y * scale),
@@ -506,13 +424,13 @@ internal static class BackdropService
     }
 
     /// <summary>
-    /// 把整屏画面画进一张位图：壁纸铺满 + 任务栏（可选）叠在其真实位置。
+    /// 把壁纸画进一张整屏位图（含任务栏区域，全屏一张图，不做任何拼接）。
     /// 绘制坐标用 DIP 的“屏幕内相对坐标”，最后整体缩放到合成分辨率。
     /// </summary>
-    private static Frame BuildFrame(DisplayGeometry display, (BitmapSource Shot, Rect Rect)? taskbar,
-        double offsetX, double offsetY, bool sharp = false)
+    private static Frame? BuildFrame(DisplayGeometry display, double offsetX, double offsetY, bool sharp = false)
     {
         var bounds = display.BoundsDip;
+        if (bounds.Width < 64 || bounds.Height < 64) return null;
         var work = WorkSize(bounds, display.DpiScale, sharp);
         double scale = work.Width / bounds.Width;
 
@@ -539,9 +457,6 @@ internal static class BackdropService
                 dc.DrawRectangle(CreateFallbackBrush(accent?.Color ?? Color.FromRgb(0x4C, 0xC2, 0xFF)),
                     null, new Rect(0, 0, bounds.Width, bounds.Height));
             }
-
-            if (taskbar is { } bar && bar.Rect.Width > 1 && bar.Rect.Height > 1)
-                dc.DrawImage(bar.Shot, bar.Rect);
 
             dc.Pop();
         }
@@ -577,71 +492,9 @@ internal static class BackdropService
         return bitmap;
     }
 
-    // ---------------------------------------------------------------------
-    // 任务栏截图
-    // ---------------------------------------------------------------------
-
-    /// <summary>
-    /// 抓任务栏（只抓一次）。必须在窗口 Show 之前调用——视图一旦盖住任务栏，抓到的就是自己的像素。
-    /// </summary>
-    private static BitmapSource? EnsureTaskbarShot(DisplayGeometry display)
-    {
-        if (_taskbarShot is not null) return _taskbarShot;
-        if (_taskbarTried) return null;
-        _taskbarTried = true;
-
-        try
-        {
-            var rect = DisplayGeometry.TaskbarRectPhysical();
-            if (rect is null) return null;
-
-            var dip = TaskbarRectDip(rect.Value, display.BoundsDip, display.DpiScale);
-            if (dip.Width < 16 || dip.Height < 16) return null;
-
-            var shot = ScreenCapture.Capture(rect.Value.Left, rect.Value.Top, rect.Value.Width, rect.Value.Height);
-            if (shot is null) return null;
-
-            _taskbarShot = shot;
-            _taskbarRectDip = dip;
-            return shot;
-        }
-        catch (Exception ex)
-        {
-            LogService.Warn($"任务栏截图失败：{ex.GetType().Name}");
-            return null;
-        }
-    }
-
-    /// <summary>
-    /// 任务栏物理矩形 → 相对整屏左上角的 DIP 矩形。
-    /// 只取与本屏相交的部分，并校验它确实贴着屏幕某条边（任务栏是停靠的）：
-    /// 多显示器混合缩放时，另一块屏的任务栏会被判为无效，宁可不叠也不错位。
-    /// </summary>
-    public static Rect TaskbarRectDip(NativeMethods.RECT rect, Rect bounds, double dpiScale)
-    {
-        if (bounds.Width <= 0 || bounds.Height <= 0 || rect.Width <= 0 || rect.Height <= 0) return Rect.Empty;
-
-        double scale = double.IsFinite(dpiScale) && dpiScale > 0 ? dpiScale : 1;
-        var mapped = new Rect(
-            rect.Left / scale - bounds.Left,
-            rect.Top / scale - bounds.Top,
-            rect.Width / scale,
-            rect.Height / scale);
-
-        mapped.Intersect(new Rect(0, 0, bounds.Width, bounds.Height));
-        if (mapped.IsEmpty || mapped.Width < 16 || mapped.Height < 16) return Rect.Empty;
-
-        // 任务栏必然贴着屏幕的一条边；不贴边说明换算出来的坐标是错的。
-        const double tolerance = 2;
-        bool docked = mapped.Top <= tolerance || mapped.Bottom >= bounds.Height - tolerance
-                      || mapped.Left <= tolerance || mapped.Right >= bounds.Width - tolerance;
-        return docked ? mapped : Rect.Empty;
-    }
-
     /// <summary>
     /// 合成分辨率（像素）。默认按整屏物理宽的一半取，夹在 480–1280 之间；
-    /// <paramref name="sharp"/>=true 时（模糊关闭）按整屏物理宽 1:1 取，上限 4096，
-    /// 保证交给 Image 的位图与屏幕像素一一对应，不会出现“没模糊却发虚”。
+    /// <paramref name="sharp"/>=true 时（模糊关闭）按整屏物理宽 1:1 取，上限 4096。
     /// </summary>
     public static (int Width, int Height) WorkSize(Rect boundsDip, double dpiScale, bool sharp = false)
     {

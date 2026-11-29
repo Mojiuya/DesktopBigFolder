@@ -98,9 +98,8 @@ internal sealed class ConfigService
         // v9：移除“大文件夹背景”高斯模糊与实时刷新；旧配置里的对应字段不再有对应属性，直接忽略。
         // v10：新增 StorageMode，条目从保管库迁到桌面同名真实文件夹（InPlace）。
         //      旧配置 incoming=9 时不做数据迁移，各条目的路径字段已足以表达位置。
-        int incoming = config.SchemaVersion;
-        config.SchemaVersion = 10;
-        if (incoming < 6) config.BlurTaskbar = false;
+        // v11：移除 BlurTaskbar（旧配置里的该字段反序列化时被忽略），新增 DisableAnimations。
+        config.SchemaVersion = 11;
         if (!Enum.IsDefined(config.StorageMode)) config.StorageMode = StorageModel.Vault;
         config.Folders ??= new List<BigFolderModel>();
         config.NameFontSize = NameStyle.Clamp(config.NameFontSize);

@@ -48,7 +48,8 @@ public sealed record CardPalette(
     Brush? GlassSheen = null,
     Brush? GlassRim = null,
     Brush? GlassOutline = null,
-    Brush? GlassHover = null);
+    Brush? GlassHover = null,
+    double BackdropBlur = AppearanceLimits.DefaultPanelBlurRadius);
 
 /// <summary>
 /// 读取 Windows 明暗主题与系统强调色，并写入 WPF 动态资源。
@@ -89,6 +90,12 @@ internal sealed class ThemeService : IDisposable
     /// </summary>
     public double CornerRadiusScale { get; private set; } = AppearanceLimits.MaxCornerRadiusScale;
 
+    /// <summary>
+    /// v1.17.0：卡片壁纸模糊数值（0–30，0 = 关闭，卡片退成纯色调玻璃）。
+    /// 与展开背景共用同一个配置项，通过 <see cref="CardPalette.BackdropBlur"/> 下发。
+    /// </summary>
+    public double BlurRadius { get; private set; } = AppearanceLimits.DefaultPanelBlurRadius;
+
     /// <summary>解析后的“卡片是否深色”：浅色/深色直接给出，跟随系统读注册表，壁纸取色看亮度。</summary>
     public bool CardIsDark { get; private set; }
 
@@ -124,6 +131,16 @@ internal sealed class ThemeService : IDisposable
     /// 设置全局圆角缩放（0–1），只重建调色板里的这个值；
     /// 卡片会在下一次 <c>ApplyBounds</c> 时按新圆角重排（圆角变化不影响尺寸，只需重绘）。
     /// </summary>
+    /// <summary>v1.17.0：设置模糊数值（同时影响卡片玻璃与展开背景）；变化时重建调色板。</summary>
+    public void SetBlurRadius(double radius)
+    {
+        if (_disposed) return;
+        var clamped = AppearanceLimits.ClampBlurRadius(radius);
+        if (Math.Abs(BlurRadius - clamped) < 1e-6) return;
+        BlurRadius = clamped;
+        ApplyCardResources();
+    }
+
     public void SetCornerRadiusScale(double scale)
     {
         if (_disposed) return;
@@ -318,7 +335,8 @@ internal sealed class ThemeService : IDisposable
             glass.Sheen,
             glass.Rim,
             glass.Outline,
-            glass.Hover);
+            glass.Hover,
+            BlurRadius);
 
         PaletteChanged?.Invoke();
     }

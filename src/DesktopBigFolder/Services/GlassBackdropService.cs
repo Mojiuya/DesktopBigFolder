@@ -24,13 +24,18 @@ internal static class GlassBackdropService
     /// <summary>缩小倍数；越大越糊、内存越小。</summary>
     private const double Downscale = 8.0;
 
-    /// <summary>模糊半径（瓦片像素）。两次叠加，接近 wisland 的两次 3×3 平均。</summary>
-    private const double BlurRadius = 2.2;
+    /// <summary>
+    /// v1.17.0：瓦片模糊半径 = 用户设定的“模糊数值” ÷ 缩小倍数。
+    /// 瓦片是 1/8 尺寸，屏幕上的视觉强度要按同一比例折算（16 DIP ≈ 2.0 瓦片像素，
+    /// 与改造前写死的 2.2 接近）。
+    /// </summary>
+    private const double BlurPerDip = 1.0 / Downscale;
 
     private static BitmapSource? _tile;
     private static Rect _screen;
     private static string _stamp = string.Empty;
     private static bool _tried;
+    private static double _tileBlur = -1;
 
     /// <summary>壁纸变化时调用；下一次 Get 会重新解码。</summary>
     public static void Invalidate()
@@ -39,23 +44,33 @@ internal static class GlassBackdropService
         _screen = Rect.Empty;
         _stamp = string.Empty;
         _tried = false;
+        _tileBlur = -1;
     }
 
     /// <summary>
     /// 取当前主屏的模糊瓦片与它覆盖的屏幕 DIP 矩形。
-    /// 壁纸是纯色、权限受限或解码失败时返回 null——卡片会退回纯色调玻璃，不影响可用性。
+    ///
+    /// v1.17.0：<paramref name="blurDip"/> 来自托盘的「大文件夹模糊数值」（0–30）。
+    /// 0 = 关闭模糊：直接返回 null，卡片退成纯色调玻璃（不铺壁纸），
+    /// 这样“关闭模糊”在卡片上的含义是确定的，而不是一张被放大糊掉的壁纸。
+    /// 壁纸是纯色、权限受限或解码失败时同样返回 null。
     /// </summary>
-    public static (BitmapSource Image, Rect Screen)? Get()
+    public static (BitmapSource Image, Rect Screen)? Get(double blurDip)
     {
+        if (!(blurDip > 0.2)) return null;
+
         var bounds = DisplayGeometry.Primary.BoundsDip;
         if (bounds.Width < 64 || bounds.Height < 64) return null;
 
+        // 模糊强度按步进取整后作缓存键：拖滑块时只在整数档位变化时重建瓦片。
+        double tileBlur = Math.Round(blurDip, 0) * BlurPerDip;
         var stamp = Stamp();
-        if (!_tried || stamp != _stamp)
+        if (!_tried || stamp != _stamp || Math.Abs(tileBlur - _tileBlur) > 0.001)
         {
             _tried = true;
             _stamp = stamp;
-            _tile = Build(bounds);
+            _tileBlur = tileBlur;
+            _tile = Build(bounds, tileBlur);
             _screen = bounds;
         }
 
@@ -69,7 +84,7 @@ internal static class GlassBackdropService
         return $"{stamp.Path}|{stamp.Length}|{stamp.WriteTicks}";
     }
 
-    private static BitmapSource? Build(Rect bounds)
+    private static BitmapSource? Build(Rect bounds, double tileBlur)
     {
         try
         {
@@ -116,8 +131,9 @@ internal static class GlassBackdropService
             var pixels = new byte[stride * th];
             rtb.CopyPixels(pixels, stride, 0);
             // 两次模糊：第一次去掉细节，第二次把过渡拉软（wisland 用两次 3×3 平均）。
-            GaussianBlur.Apply(pixels, tw, th, BlurRadius);
-            GaussianBlur.Apply(pixels, tw, th, BlurRadius);
+            // 强度来自用户设定：数值越大越糊，0 根本不会走到这里（见 Get 的早退）。
+            GaussianBlur.Apply(pixels, tw, th, tileBlur);
+            GaussianBlur.Apply(pixels, tw, th, tileBlur);
 
             var result = BitmapSource.Create(tw, th, 96, 96, PixelFormats.Pbgra32, null, pixels, stride);
             result.Freeze();

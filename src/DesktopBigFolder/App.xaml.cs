@@ -46,6 +46,12 @@ public partial class App : Application
     private DispatcherTimer? _saveTimer;
     private DispatcherTimer? _trimTimer;
     private DispatcherTimer? _panelRecycleTimer;
+
+    /// <summary>
+    /// v1.17.0：模糊滑块拖动时的去抖。整屏模糊是一条“解码/合成 → 高斯 → 上屏”的重链路，
+    /// 每滑过一个整数档位都重算会让滑块发滞；这里只在停手 90ms 后重建一次。
+    /// </summary>
+    private DispatcherTimer? _blurApplyTimer;
     private string _executablePath = string.Empty;
     private bool _cardsVisible = true;
     private bool _exiting;
@@ -435,6 +441,10 @@ public partial class App : Application
         _theme.SetCardTheme(_config.CardTheme);
         // v1.8.0：圆角缩放同理——它随调色板下发，晚设会让第一帧用满圆角再跳变。
         _theme.SetCornerRadiusScale(_config.CornerRadiusScale);
+        // v1.17.0：模糊数值同时管卡片玻璃与展开背景，同样随调色板下发。
+        _theme.SetBlurRadius(_config.PanelBlurRadius);
+        // v1.17.0：动效开关是进程级标志，必须在第一帧之前写入。
+        MotionProfile.SetEnabled(!_config.DisableAnimations);
         _theme.Apply();
         // v1.8.0：动画帧率跟随显示器刷新率；展开时还会再探一次，兼顾中途改刷新率。
         FrameRateService.Detect();
@@ -501,7 +511,7 @@ public partial class App : Application
         _tray.NameBackgroundOpacityRequested += SetNameBackgroundOpacity;
         _tray.PanelBlurRadiusRequested += SetPanelBlurRadius;
         _tray.CornerRadiusScaleRequested += SetCornerRadiusScale;
-        _tray.ToggleBlurTaskbarRequested += ToggleBlurTaskbar;
+        _tray.ToggleAnimationsRequested += ToggleAnimations;
         _tray.ToggleShadowRequested += ToggleShadow;
         _tray.ToggleStartupRequested += ToggleStartup;
         _tray.ToggleLaunchToastRequested += ToggleLaunchToast;
@@ -608,7 +618,7 @@ public partial class App : Application
             try
             {
                 var display = DisplayGeometry.ForWindow(IntPtr.Zero);
-                if (BackdropService.Prewarm(_config.PanelBlurRadius, display, _config.BlurTaskbar))
+                if (BackdropService.Prewarm(_config.PanelBlurRadius, display))
                 {
                     // 预热留下的中间帧不再需要，只保留最终那张半分辨率图。
                     BackdropService.ReleaseFrames();
@@ -670,7 +680,7 @@ public partial class App : Application
             Theme = _config.CardTheme,
             IconMask = _config.IconMask,
             PanelBlurRadius = _config.PanelBlurRadius,
-            BlurTaskbar = _config.BlurTaskbar,
+            DisableAnimations = _config.DisableAnimations,
             CornerRadiusScale = _config.CornerRadiusScale,
             ShowShadow = _config.ShowShadow,
             ShowLaunchToast = _config.ShowLaunchToast,
@@ -1285,7 +1295,7 @@ public partial class App : Application
         // 不再固定用主显示器工作区——副屏或不同缩放比例下会错位。
         var display = DisplayGeometry.ForWindow(owner?.Handle ?? IntPtr.Zero);
         EnsurePanel().ShowFor(folder, _icons, display, owner?.GetCardBounds(),
-            _config.PanelBlurRadius, _config.BlurTaskbar);
+            _config.PanelBlurRadius);
     }
 
     private void OnOutsideClicked()
@@ -1536,6 +1546,7 @@ public partial class App : Application
             ? null
             : new List<ShellMenuCommand> { new(cmdRemove, UiText.RemoveItem) };
 
+        bool fromPanel = IsPanelShowing(folder);
         int choice = ShellContextMenu.Show(item.SourcePath, point.X, point.Y, topCommands, bottomCommands);
         switch (choice)
         {
@@ -1553,7 +1564,15 @@ public partial class App : Application
                 RemoveItemFromFolder(folder, item);
                 break;
         }
+
+        // v1.17.0：从展开视图里选完右键菜单的任一项后，把摊开的图标全部收起。
+        // 放在动作之后：打开程序/在资源管理器显示都需要先拿到路径，收起不会影响它们。
+        if (fromPanel && IsPanelShowing(folder)) _panel?.HidePanel();
     }
+
+    /// <summary>当前展开视图是否正显示这张大文件夹。</summary>
+    private bool IsPanelShowing(BigFolderModel folder)
+        => _panel is { IsOpen: true } && ReferenceEquals(_panel.OperatingFolder, folder);
 
     /// <summary>功能 4：右键“从大文件夹移除”等同于取出，文件会回到桌面。</summary>
     private void RemoveItemFromFolder(BigFolderModel folder, IconReference item)
@@ -1565,12 +1584,21 @@ public partial class App : Application
         var menu = new ContextMenu { StaysOpen = false };
         menu.SetResourceReference(FrameworkElement.StyleProperty, "TrayContextMenuStyle");
 
+        bool fromPanel = IsPanelShowing(folder);
         var open = new MenuItem { Header = "打开" };
-        open.Click += (_, _) => ActivateItem(folder, item);
+        open.Click += (_, _) =>
+        {
+            ActivateItem(folder, item);
+            if (fromPanel && IsPanelShowing(folder)) _panel?.HidePanel();
+        };
         menu.Items.Add(open);
 
         var reveal = new MenuItem { Header = "在资源管理器中显示" };
-        reveal.Click += (_, _) => _launch?.RevealInExplorer(item);
+        reveal.Click += (_, _) =>
+        {
+            _launch?.RevealInExplorer(item);
+            if (fromPanel && IsPanelShowing(folder)) _panel?.HidePanel();
+        };
         menu.Items.Add(reveal);
 
         menu.Items.Add(new Separator());
@@ -1579,7 +1607,11 @@ public partial class App : Application
             Header = "从大文件夹移除",
             IsEnabled = !_config.Locked
         };
-        remove.Click += (_, _) => RemoveItemFromFolder(folder, item);
+        remove.Click += (_, _) =>
+        {
+            RemoveItemFromFolder(folder, item);
+            if (fromPanel && IsPanelShowing(folder)) _panel?.HidePanel();
+        };
         menu.Items.Add(remove);
 
         menu.Placement = PlacementMode.MousePoint;
@@ -1939,22 +1971,45 @@ public partial class App : Application
         LogService.Info($"卡片圆角：{_config.CornerRadiusScale:P0}（≈{radius:0.#} DIP）");
     }
 
-    /// <summary>v1.8.0：托盘“展开背景模糊半径”滑块（0–30 DIP）。视图开着时立刻重建背景。</summary>
+    /// <summary>
+    /// v1.17.0：托盘「大文件夹模糊数值」滑块（0–30 整数）。
+    /// 同时作用于卡片磨砂与展开背景；0 = 关闭（卡片退成纯色调玻璃、展开背景为清晰壁纸）。
+    /// </summary>
     private void SetPanelBlurRadius(double radius)
     {
-        _config.PanelBlurRadius = AppearanceLimits.ClampBlurRadius(radius);
-        _panel?.ApplyBlurSettings(_config.PanelBlurRadius, _config.BlurTaskbar);
+        // 滑块已经按整数步进给值，这里再钳一次范围并取整，保证配置里只有 0–30 的整数。
+        _config.PanelBlurRadius = Math.Round(AppearanceLimits.ClampBlurRadius(radius));
+        // 卡片：只刷玻璃底面（轻量），拖滑块时视觉立刻跟着变。
+        foreach (var window in _windows) window.SetBackdropBlur(_config.PanelBlurRadius);
+        // 展开背景是整屏图，去抖后再重建；调色板也在这一刻同步一次（新卡片才拿得到新值）。
+        _blurApplyTimer ??= new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(90)
+        };
+        _blurApplyTimer.Stop();
+        _blurApplyTimer.Tick -= OnBlurApplyTick;
+        _blurApplyTimer.Tick += OnBlurApplyTick;
+        _blurApplyTimer.Start();
         ScheduleSave();
-        LogService.Info($"展开背景模糊半径：{_config.PanelBlurRadius:0.#} DIP");
+        LogService.Info($"模糊数值：{_config.PanelBlurRadius:0} DIP" +
+                        (_config.PanelBlurRadius <= BackdropService.BlurThreshold ? "（关闭）" : string.Empty));
     }
 
-    /// <summary>v1.8.0：是否连任务栏一起模糊。</summary>
-    private void ToggleBlurTaskbar()
+    private void OnBlurApplyTick(object? sender, EventArgs e)
     {
-        _config.BlurTaskbar = !_config.BlurTaskbar;
-        _panel?.ApplyBlurSettings(_config.PanelBlurRadius, _config.BlurTaskbar);
+        _blurApplyTimer?.Stop();
+        // 停手后同步一次调色板：Palette.BackdropBlur 与新卡片都以这里为准。
+        _theme?.SetBlurRadius(_config.PanelBlurRadius);
+        _panel?.ApplyBlurSettings(_config.PanelBlurRadius);
+    }
+
+    /// <summary>v1.17.0：关闭/恢复所有动效。只改进程标志，之后新开的动画才按新值走。</summary>
+    private void ToggleAnimations()
+    {
+        _config.DisableAnimations = !_config.DisableAnimations;
+        MotionProfile.SetEnabled(!_config.DisableAnimations);
         ScheduleSave();
-        LogService.Info($"展开时任务栏：{(_config.BlurTaskbar ? "与桌面一起模糊" : "保持清晰（整屏背景仍是一次模糊）")}");
+        LogService.Info($"动效：{(_config.DisableAnimations ? "已关闭" : "正常播放")}");
     }
 
     /// <summary>N3：托盘“文件夹阴影”开关；逐窗口释放/创建阴影资源。</summary>

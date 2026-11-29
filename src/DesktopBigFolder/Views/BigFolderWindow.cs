@@ -165,6 +165,9 @@ internal sealed class BigFolderWindow : IDisposable
     /// <summary>修复 1：把最新调色板下发给这张卡片（已存在的卡片也会真正换色）。</summary>
     public void SetTheme(CardPalette palette) => _card.ApplyTheme(palette);
 
+    /// <summary>v1.17.0：模糊数值变化时只刷玻璃底面（不重建网格）。</summary>
+    public void SetBackdropBlur(double blur) => _card.SetBackdropBlur(blur);
+
     /// <summary>
     /// 功能 8：重命名/Delete 键都需要键盘焦点。卡片窗口平时置底，
     /// 这里只请求激活以便接收键盘输入，Z 序仍由 WM_WINDOWPOSCHANGING 压到最底层。

@@ -51,7 +51,7 @@ internal static class GlassPreviewRenderer
             Background = new SolidColorBrush(Color.FromRgb(0x2C, 0x4A, 0x66))
         };
 
-        var tile = GlassBackdropService.Get();
+        var tile = GlassBackdropService.Get(AppearanceLimits.DefaultPanelBlurRadius);
         if (tile is { } backdrop)
         {
             root.Children.Add(new Image
