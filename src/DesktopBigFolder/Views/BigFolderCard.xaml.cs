@@ -98,7 +98,6 @@ public partial class BigFolderCard : UserControl
     /// 本次按下是否落在名字区域。名字的单击语义是“选中 / 再次单击改名”，
     /// 不能顺带触发展开，否则改名入口会被展开视图抢走。
     /// </summary>
-    private bool _pressOnName;
     private Point _moveStartScreen;
     private Point _movePressPoint;
     private double _moveStartX;
@@ -133,10 +132,11 @@ public partial class BigFolderCard : UserControl
         CardBorder.PreviewMouseMove += OnCardMoveMove;
         CardBorder.PreviewMouseLeftButtonUp += OnCardMoveUp;
 
-        // v1.14.0：玻璃表面的悬停提亮（wisland 的 hover 反馈）。
-        // 只改 GlassSurface.Hover 这个依赖属性，不碰布局、不改命中范围。
-        CardBorder.MouseEnter += (_, _) => AnimateGlassHover(1.0);
-        CardBorder.MouseLeave += (_, _) => AnimateGlassHover(0.0);
+        // v1.16.0：**取消整卡悬停提亮**。
+        // 卡片窗口是 WS_EX_LAYERED 分层窗口，GlassSurface 的 Hover 每帧都会重绘整卡
+        // （新建几何/画刷 + 重新缩放模糊底图），再触发整窗合成与位图回传；
+        // 动画结束后这些中间位图不会立刻归还，表现为“悬浮一下内存就涨、移走不回落”。
+        // 现在悬停反馈只发生在图标格与缩略区（见 IconTile / CreateThumbnailGroup）。
         CardBorder.LostMouseCapture += OnCardMoveLostCapture;
 
         // 修复 3：焦点离开卡片（切应用、点其他卡片、弹出菜单）时提交内联重命名，
@@ -299,26 +299,11 @@ public partial class BigFolderCard : UserControl
             Math.Clamp(h / screen.Height, 0, 1));
     }
 
-    /// <summary>悬停提亮：120ms 缓出，鼠标划过时不会闪。</summary>
-    private void AnimateGlassHover(double target)
-    {
-        var animation = new DoubleAnimation(target, TimeSpan.FromMilliseconds(120))
-        {
-            EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
-        };
-        Glass.BeginAnimation(GlassSurface.HoverProperty, animation);
-    }
+    // v1.16.0：整卡悬停提亮已移除（原因见构造函数里的说明）。
+    // GlassSurface.Hover / Press 两个依赖属性保留——离屏预览渲染器仍在用它们做静态对比图。
 
-    /// <summary>
-    /// 按下反馈：只提亮，不缩放。卡片同时承担拖动、拉伸与单击启动，
-    /// 任何缩放都会让命中点漂移——wisland 的“压扁”只适合纯展示的胶囊。
-    /// </summary>
-    private void SetGlassPress(bool pressed)
-    {
-        var animation = new DoubleAnimation(pressed ? 1.0 : 0.0,
-            TimeSpan.FromMilliseconds(pressed ? 90 : 160));
-        Glass.BeginAnimation(GlassSurface.PressProperty, animation);
-    }
+    // v1.16.0：按下提亮同样移除——它和悬停走同一条「重绘整卡 → 分层窗口重传」的路径，
+    // 拖动时每帧都会重新合成整张卡片。卡片本身的位移已经足够作为操作反馈。
 
     /// <summary>
     /// v1.9.0：设置图标遮罩。卡片内的图标与缩略格都换成同一形状。
@@ -838,7 +823,29 @@ public partial class BigFolderCard : UserControl
             grid.Children.Add(visual);
         }
 
-        border.Child = grid;
+        // v1.16.0：缩略区整体高亮。
+        // 用户要求：悬浮时出现一个「同时框住 4 个小图标」的高亮框，
+        // **尺寸与普通图标的选择框完全一致**（一个图标格 = IconSize），
+        // 圆角则与卡片圆角同步（clamp 到格子边长的一半，否则 60px 圆角会画成圆形）。
+        // 这样 4 个小图标在视觉上被当成「一个图标」，不会逐个亮起来。
+        var highlight = new Border
+        {
+            Width = metrics.IconSize,
+            Height = metrics.IconSize,
+            CornerRadius = new CornerRadius(
+                GridLayoutCalculator.ThumbnailHighlightRadius(metrics.CornerRadius, metrics.IconSize)),
+            Background = Brushes.Transparent,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        highlight.Child = grid;
+
+        Brush hoverBrush = _palette?.TileHover
+                           ?? (Brush)Application.Current.Resources["TileHoverBrush"];
+        border.MouseEnter += (_, _) => highlight.Background = hoverBrush;
+        border.MouseLeave += (_, _) => highlight.Background = Brushes.Transparent;
+
+        border.Child = highlight;
         border.MouseLeftButtonUp += (_, e) =>
         {
             ExpandRequested?.Invoke(_folder!);
@@ -1126,17 +1133,6 @@ public partial class BigFolderCard : UserControl
         CardContextMenuRequested?.Invoke(_folder);
     }
 
-    /// <summary>节点是否位于“文件夹名字”区域内（名字本体、描边层、名字胶囊都算）。</summary>
-    private bool IsWithinNameRow(DependencyObject? node)
-    {
-        while (node is not null)
-        {
-            if (ReferenceEquals(node, NameRow)) return true;
-            node = VisualTreeHelper.GetParent(node);
-        }
-        return false;
-    }
-
     private static T? FindAncestor<T>(DependencyObject? node) where T : DependencyObject
     {
         while (node is not null)
@@ -1215,12 +1211,10 @@ public partial class BigFolderCard : UserControl
         Keyboard.Focus(this);
         _movePressed = true;
         _moving = false;
-        _pressOnName = IsWithinNameRow(source);
         _movePressPoint = point;
         _moveStartScreen = PointToScreen(e.GetPosition(this));
         _moveStartX = _folder.X;
         _moveStartY = _folder.Y;
-        SetGlassPress(true);
     }
 
     private void OnCardMoveMove(object sender, MouseEventArgs e)
@@ -1277,12 +1271,10 @@ public partial class BigFolderCard : UserControl
     private void OnCardMoveUp(object sender, MouseButtonEventArgs e)
     {
         if (!_movePressed) return;
-        // v1.7.0：卡片空白处的“纯单击”（没有移动过）直接展开全屏视图。
-        // 参考视频里就是“点一下大文件夹 → 进入文件夹”，而旧实现只有缩略区那一格能展开，
-        // 条目少于一整页时（没有缩略区）根本没有展开入口。
-        bool clicked = !_moving && !_pressOnName;
+        // v1.16.0：卡片空白处的单击**不再展开**。
+        // 展开入口只保留两个：右下角缩略区（左键）与右键菜单「展开全部」。
+        // 好处是空白区域的按下-松开可以纯粹当作拖动起点，不会误触全屏视图。
         EndMoveDrag(commit: _moving);
-        if (clicked && _folder is not null) ExpandRequested?.Invoke(_folder);
         e.Handled = true;
     }
 
@@ -1295,9 +1287,7 @@ public partial class BigFolderCard : UserControl
     {
         bool wasMoving = _moving;
         _movePressed = false;
-        SetGlassPress(false);
         _moving = false;
-        _pressOnName = false;
         if (Mouse.Captured == CardBorder) CardBorder.ReleaseMouseCapture();
         Mouse.OverrideCursor = null;
         GuidesChanged?.Invoke(null, null);

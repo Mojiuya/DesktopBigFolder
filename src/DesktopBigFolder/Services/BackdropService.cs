@@ -77,6 +77,16 @@ internal static class BackdropService
     private static Rect _taskbarRectDip = Rect.Empty;
     private static bool _taskbarTried;
 
+    // ---- v1.16.0：最终结果缓存 ----
+    // 以前每次展开都 ClearCache() 重算整屏模糊（解码壁纸 + 抓 Progman 配准 + 合成 + 高斯），
+    // 全部在 UI 线程，用户感受到的就是"每次点开都要卡一下"。
+    // 现在把「几何 + 半径 + 任务栏开关 + 壁纸代数」作为 key，命中就直接返回同一张冻结位图；
+    // 收起时只释放物理分辨率的中间帧（几十 MB），保留这张半分辨率结果（约 8 MB）。
+    private readonly record struct ResultKey(Rect Bounds, double Radius, bool BlurTaskbar, int WallpaperGen);
+    private static ResultKey? _resultKey;
+    private static BackdropResult? _result;
+    private static int _wallpaperGen;
+
     // v1.11.0：壁纸放置校准的平移量（DIP）。见 WallpaperAlignment 的说明——
     // 系统对“填充”的排布不一定等于“居中裁切”，用一次配准把差值补上，
     // 模糊层才会与真实壁纸严格对齐。
@@ -115,6 +125,28 @@ internal static class BackdropService
         _offsetY = 0;
         _calibrationTried = false;
         _lastCalibrationUtc = default;
+        // v1.16.0：结果缓存也要一起失效，否则换壁纸后仍会拿到旧图。
+        _result = null;
+        _resultKey = null;
+        _wallpaperGen++;
+    }
+
+    /// <summary>
+    /// v1.16.0：收起视图时释放「大块中间帧」，但**保留最终模糊图**。
+    ///
+    /// 物理分辨率的合成帧（4K 下约 33 MB）和任务栏截图收起后不再需要，立即归还；
+    /// 半分辨率的最终图（约 8 MB）留着，下次展开直接命中，不再重算整条链路。
+    /// 这是"内存"与"每次点开都要等"之间的取舍——8 MB 换秒开。
+    /// </summary>
+    public static void ReleaseFrames()
+    {
+        _framePlain = null;
+        _frameWithTaskbar = null;
+        _frameSharpPlain = null;
+        _frameSharpWithTaskbar = null;
+        _taskbarShot = null;
+        _taskbarRectDip = Rect.Empty;
+        _taskbarTried = false;
     }
 
     /// <summary>
@@ -135,6 +167,10 @@ internal static class BackdropService
         _offsetY = 0;
         _calibrationTried = false;
         _lastCalibrationUtc = default;
+        // v1.16.0：壁纸换了，最终结果必然过期。
+        _result = null;
+        _resultKey = null;
+        _wallpaperGen++;
     }
 
     /// <summary>
@@ -168,10 +204,15 @@ internal static class BackdropService
     public static BackdropResult Create(double blurRadiusDip, DisplayGeometry display,
         bool blurTaskbar, bool reuseCache)
     {
+        // v1.16.0：先查「最终结果缓存」。以前这里第一行是 `if (!reuseCache) ClearCache()`，
+        // 导致每次展开都重算整屏模糊；现在改成按 key 判断——壁纸、显示器几何、半径、
+        // 任务栏开关四者都没变时，直接复用上次那张冻结位图（0 ms）。
+        // reuseCache 参数保留只为兼容调用方，实际是否复用由 key 决定。
+        var key = NewResultKey(display, blurRadiusDip, blurTaskbar);
+        if (_resultKey == key && _result is { } cached) return cached;
+
         try
         {
-            if (!reuseCache) ClearCache();
-
             // v1.13.0：半径 0（或接近 0）= 关闭模糊。
             // 此时不但不做高斯，还必须按**物理分辨率**合成，否则半分辨率图被拉伸，
             // 用户看到的就是“关掉模糊还是糊的”。
@@ -182,7 +223,7 @@ internal static class BackdropService
                 // 不再额外叠一张截图（叠上去也是同样的像素，只会多占显存）。
                 var sharpFrame = Compose(display, withTaskbar: true, sharp: true);
                 var sharpImage = sharpFrame is null ? null : Render(sharpFrame, 0);
-                return new BackdropResult(sharpImage, null, Rect.Empty);
+                return Store(new BackdropResult(sharpImage, null, Rect.Empty), display, blurRadiusDip, blurTaskbar);
             }
 
             var frame = Compose(display, blurTaskbar, sharp: false);
@@ -190,12 +231,52 @@ internal static class BackdropService
 
             // 不模糊任务栏时，任务栏以原始截图叠在模糊背景之上：位置与图标都与展开前一致。
             var taskbar = blurTaskbar ? null : EnsureTaskbarShot(display);
-            return new BackdropResult(image, taskbar, taskbar is null ? Rect.Empty : _taskbarRectDip);
+            return Store(new BackdropResult(image, taskbar, taskbar is null ? Rect.Empty : _taskbarRectDip),
+                display, blurRadiusDip, blurTaskbar);
         }
         catch (Exception ex)
         {
             LogService.Warn($"生成展开背景失败：{ex.GetType().Name}");
             return new BackdropResult(null, null, Rect.Empty);
+        }
+    }
+
+    /// <summary>
+    /// v1.16.0：把算好的结果连同它的 key 一起记下来。
+    /// 注意 key 要在计算**之后**重算——<see cref="Compose"/> 发现显示器几何变化时会
+    /// 内部 <see cref="ClearCache"/>，那会让壁纸代数 +1；用旧代数存 key 会导致永远不命中。
+    /// </summary>
+    private static BackdropResult Store(BackdropResult result, DisplayGeometry display,
+        double blurRadiusDip, bool blurTaskbar)
+    {
+        _result = result;
+        _resultKey = NewResultKey(display, blurRadiusDip, blurTaskbar);
+        return result;
+    }
+
+    private static ResultKey NewResultKey(DisplayGeometry display, double blurRadiusDip, bool blurTaskbar)
+        => new(display.BoundsDip, Math.Round(blurRadiusDip, 1), blurTaskbar, _wallpaperGen);
+
+    /// <summary>
+    /// v1.16.0：启动后空闲预热一次展开背景。
+    ///
+    /// 必须在 UI 线程调用——<c>EnsureCalibration</c> 会通过 <see cref="CardsProvider"/>
+    /// 读取卡片矩形（UI 对象），后台线程访问会抛跨线程异常。
+    /// 调用方应放在启动完成之后、用户尚未开始操作的时段（见 App 里的延迟调度）。
+    /// </summary>
+    public static bool Prewarm(double blurRadiusDip, DisplayGeometry display, bool blurTaskbar)
+    {
+        if (_resultKey == NewResultKey(display, blurRadiusDip, blurTaskbar) && _result is not null)
+            return true;
+        try
+        {
+            Create(blurRadiusDip, display, blurTaskbar, reuseCache: true);
+            return _result is not null;
+        }
+        catch (Exception ex)
+        {
+            LogService.Warn($"预热展开背景失败：{ex.GetType().Name}");
+            return false;
         }
     }
 

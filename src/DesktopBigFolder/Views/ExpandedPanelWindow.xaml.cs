@@ -939,8 +939,9 @@ public partial class ExpandedPanelWindow : Window
             _closing = false;
             Hide();
             ResetVisualState();
-            // 收起后任务栏重新可见：丢掉缓存，下次展开抓一份最新的。
-            BackdropService.ClearCache();
+            // v1.16.0：弃用 ClearCache()——它会把整屏模糊结果一起丢掉，下次展开重算。
+            // ReleaseFrames 只归还物理分辨率的大帧，保留最终图，展开时直接命中。
+            BackdropService.ReleaseFrames();
         };
         RootLayer.BeginAnimation(OpacityProperty, fade);
     }
@@ -1129,7 +1130,8 @@ public partial class ExpandedPanelWindow : Window
         _closing = false;
         Hide();
         ResetVisualState();
-        BackdropService.ClearCache();
+        // v1.16.0：同上，只释放大帧、保留结果缓存。
+        BackdropService.ReleaseFrames();
     }
 
     /// <summary>把网格外的点钳回网格边缘，取出它对应的槽位。</summary>

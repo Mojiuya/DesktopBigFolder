@@ -538,6 +538,54 @@ public partial class App : Application
         // v1.12.1：启动阶段的图标解析、JIT 与首帧渲染会留下大量一次性页面，
         // 等界面稳定下来后在空闲优先级做一次整理，常驻内存能明显回落。
         ScheduleMemoryTrim(TimeSpan.FromSeconds(3));
+        // v1.16.0：再往后一点预热展开背景，让「启动后第一次展开」也不必现算。
+        ScheduleBackdropPrewarm();
+    }
+
+    private DispatcherTimer? _prewarmTimer;
+
+    /// <summary>
+    /// v1.16.0：启动后空闲时预热一次展开背景。
+    ///
+    /// 展开视图首次打开要跑「解码壁纸 → PrintWindow 抓 Progman 配准 → 合成整屏 BGRA
+    /// → 整屏高斯模糊」，全在 UI 线程同步执行，用户点开时会明显顿一下。
+    /// 这里趁用户还没开始操作先算好；4 秒后才动，遇到鼠标按下就顺延 2 秒（最多 3 次），
+    /// 避免把拖动或点击打断。
+    ///
+    /// 必须在 UI 线程调用：<c>EnsureCalibration</c> 会读取卡片矩形（UI 对象）。
+    /// </summary>
+    private void ScheduleBackdropPrewarm()
+    {
+        _prewarmTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
+        {
+            Interval = TimeSpan.FromSeconds(4)
+        };
+        int deferrals = 0;
+        _prewarmTimer.Tick += (_, _) =>
+        {
+            if (System.Windows.Input.Mouse.LeftButton == System.Windows.Input.MouseButtonState.Pressed
+                && deferrals++ < 3)
+            {
+                _prewarmTimer!.Interval = TimeSpan.FromSeconds(2);
+                return;
+            }
+            _prewarmTimer!.Stop();
+            try
+            {
+                var display = DisplayGeometry.ForWindow(IntPtr.Zero);
+                if (BackdropService.Prewarm(_config.PanelBlurRadius, display, _config.BlurTaskbar))
+                {
+                    // 预热留下的中间帧不再需要，只保留最终那张半分辨率图。
+                    BackdropService.ReleaseFrames();
+                    LogService.Info("展开背景已预热，下次展开可直接复用。");
+                }
+            }
+            catch (Exception ex)
+            {
+                LogService.Warn($"展开背景预热失败：{ex.GetType().Name}");
+            }
+        };
+        _prewarmTimer.Start();
     }
 
     /// <summary>

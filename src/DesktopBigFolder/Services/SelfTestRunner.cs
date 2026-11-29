@@ -755,6 +755,19 @@ internal static class SelfTestRunner
             ConfigService.Normalize(inPlaceCfg);
             Check("v15.3 InPlace 模型不被 Normalize 改写", inPlaceCfg.StorageMode == StorageModel.InPlace);
 
+            // ---- v1.16.0：缩略区整体高亮的圆角规则 ----
+            // 尺寸固定为一个图标脚位（IconSize），圆角跟卡片走；只有超过半边长才钳制，
+            // 否则 60px 圆角的卡片会把 56px 的格子画成圆形。
+            Check("v16 缩略区高亮圆角跟随卡片圆角",
+                Math.Abs(GridLayoutCalculator.ThumbnailHighlightRadius(24, 56) - 24) < 0.01,
+                $"{GridLayoutCalculator.ThumbnailHighlightRadius(24, 56):0.##}");
+            Check("v16 大圆角时高亮圆角钳到半边长",
+                Math.Abs(GridLayoutCalculator.ThumbnailHighlightRadius(60, 56) - 28) < 0.01,
+                $"{GridLayoutCalculator.ThumbnailHighlightRadius(60, 56):0.##}");
+            Check("v16 高亮圆角不让负值漏过去",
+                GridLayoutCalculator.ThumbnailHighlightRadius(-5, 56) == 0 &&
+                GridLayoutCalculator.ThumbnailHighlightRadius(24, 0) == 0);
+
             // ---- v12.3：界面用语统一（只叫“大文件夹”）----
             var uiTexts = new[]
             {
