@@ -137,6 +137,26 @@ public partial class App : Application
                 return;
             }
 
+            // v1.16.1：缩略区瓦片对比图（--thumb-preview=<png>）。
+            // 与 --glass-preview 同类：只渲染、不建窗口、不读配置，用于回归比对。
+            var thumbArg = _startupArgs.FirstOrDefault(a =>
+                a.StartsWith("--thumb-preview=", StringComparison.OrdinalIgnoreCase));
+            if (thumbArg is not null)
+            {
+                try
+                {
+                    var file = thumbArg["--thumb-preview=".Length..].Trim('"');
+                    ThumbnailPreviewRenderer.Render(file);
+                    Shutdown(0);
+                }
+                catch (Exception ex)
+                {
+                    LogService.Error("缩略区对比图渲染失败。", ex);
+                    Shutdown(1);
+                }
+                return;
+            }
+
             // v1.15.0：把一张卡片从「保管库」迁到「桌面真实文件夹」（InPlace）。
             // 用法：--migrate-inplace=卡片名或 Id。一次性执行后退出，不做任何 UI 操作。
             // 迁移只做同卷 rename（0 字节），并逐条写 journal 以便回滚。

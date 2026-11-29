@@ -9,6 +9,7 @@ using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using DesktopBigFolder.Controls;
 using DesktopBigFolder.Models;
@@ -721,137 +722,42 @@ public partial class BigFolderCard : UserControl
         _dropIndicator.BorderBrush = accent;
         _dropIndicator.BorderThickness = new Thickness(1.5);
         // 与图标瓦片同一个圆角系数，视觉上像“这个格子被让出来了”。
-        _dropIndicator.CornerRadius = new CornerRadius(Math.Max(8, _metrics.CornerRadius * 0.55));
+        _dropIndicator.CornerRadius =
+            new CornerRadius(GridLayoutCalculator.TileCornerRadius(_metrics.CornerRadius));
         _dropIndicator.Margin = new Thickness(_metrics.Gap / 2);
     }
 
     private Border CreateThumbnailGroup(GridCell cell, CardMetrics metrics)
     {
         var indices = cell.ThumbnailIndices;
-        var shape = GridLayoutCalculator.ThumbnailGridShape(indices.Count);
         // v1.13.4：已经可见的条目 = 大图标区（缩略格编号之前全部）+ 缩略区显示的条目；
         // 装不下的部分只体现在提示文案里（“还有 N 个”）。
         int hiddenCount = _folder is null
             ? 0
             : Math.Max(0, _folder.Items.Count - (cell.CellIndex + indices.Count));
 
-        // v1.14.1：小图标尺寸、外框尺寸、列宽三者由同一个函数给出。
-        // 旧式把 Grid 声明成 n×pitch（2×2 时 59），却放在 56 宽的外框里，
-        // 内容比外框宽 3 px，被外框按边界裁掉右侧/底部约 2 px——
-        // 这就是“缩略图仍有裁切”：左、上完好，右、下被切平。
-        double gap = CardMetrics.ThumbnailGap;
-        var tile = GridLayoutCalculator.ThumbnailLayout(
-            metrics.IconSize, shape.Rows, shape.Columns, gap, indices.Count);
-        double mini = tile.Icon;
-        double totalWidth = tile.Width > 0 ? tile.Width : metrics.IconSize;
-        double totalHeight = tile.Height > 0 ? tile.Height : metrics.IconSize;
-
-        var border = new Border
+        // v1.16.1：整块瓦片交给 ThumbnailGroupTile——尺寸、圆角、悬停底色、命中区
+        // 都跟普通图标瓦片同一套几何，这里只负责把条目图标取出来并转发展开事件。
+        var icons = new List<BitmapSource?>(indices.Count);
+        foreach (int index in indices)
         {
-            Tag = "ThumbnailGroup",
-            // 外框 = 内容尺寸 + 1px 余量（2×2 仍是 2×26.5+3 = 56，与大图标脚位一致），
-            // 盒内零溢出；额外 1px 是给抗锯齿留的边，避免圆角边缘正好压在盒边界上被裁掉半像素。
-            Width = totalWidth + 2,
-            Height = totalHeight + 2,
-            Margin = new Thickness(0),
-            // v1.13.2：**不再画框**。v1.13.0 只是把外框缩到一个图标格大小，
-            // 但「1px 边框 + 半透明底 + 中间一两个小图标」在屏幕上仍是一个空占位框，
-            // 跟旁边两个铺满的图标完全不是一回事（用户截图里第三个格子就是它）。
-            // 缩略区现在只剩小图标本身，点它仍然展开全部。
-            Background = Brushes.Transparent,
-            BorderThickness = new Thickness(0),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Cursor = Cursors.Hand,
-            // v1.13.4：容量扩到 9 后，20+ 条目的大文件夹缩略区仍放不下全部，
-            // 提示里写清还剩几个，比笼统的“还有更多”更有信息量。
-            ToolTip = hiddenCount > 0 ? $"还有 {hiddenCount} 个，单击展开全部" : "单击展开全部"
-        };
-
-        if (shape.Rows <= 0 || shape.Columns <= 0)
-        {
-            // 没有可显示的条目：不画任何格子，避免出现一整块空方框。
-            border.Child = null;
-            return border;
-        }
-
-        var grid = new Grid
-        {
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            // v1.14.1：声明尺寸 = 列/行定义之和，且**等于外框尺寸**。
-            // 旧实现每列都是 pitch（图标+缝隙），n 列比可见内容多出一个末端缝隙，
-            // 多出来的 3 px 必然溢出某个盒子并被裁掉。
-            // 现在缝隙算在“前一列”里（最后一列只有图标），总和恰好是可见内容宽度。
-            Width = totalWidth,
-            Height = totalHeight
-        };
-        for (int c = 0; c < shape.Columns; c++)
-            grid.ColumnDefinitions.Add(new ColumnDefinition
+            if (_folder is null || index < 0 || index >= _folder.Items.Count)
             {
-                Width = new GridLength(c == shape.Columns - 1 ? mini : mini + gap)
-            });
-        for (int r = 0; r < shape.Rows; r++)
-            grid.RowDefinitions.Add(new RowDefinition
-            {
-                Height = new GridLength(r == shape.Rows - 1 ? mini : mini + gap)
-            });
-
-        // v1.13.0：只为**真实存在的条目**创建视觉。
-        // 旧实现固定建 4 个 IconVisual，缺图标时它会画出 ◻ 兜底符号，
-        // 屏幕上就是那两三个“空心占位框”。
-        for (int i = 0; i < indices.Count; i++)
-        {
-            int index = indices[i];
-            if (index < 0 || index >= _folder!.Items.Count) continue;
-
+                icons.Add(null);
+                continue;
+            }
             var item = _folder.Items[index];
             EnsureIcon(item);
-            if (item.Icon is null) continue;
-
-            // v1.10.0：缩略格也走同一套图标视觉（遮罩 + 必要时补主色底），
-            // 否则同一个图标在缩略格里是“空心的”、在大图标格子里是实心的。
-            var visual = new IconVisual(mini);
-            visual.SetMask(_mask);
-            visual.SetIcon(item.Icon);
-            // 缝隙已经算在前一列的列宽里，这里不再加外边距——
-            // 加了就会把图标挤小（mini − gap），右下角那一格也就对不齐了。
-            visual.HorizontalAlignment = HorizontalAlignment.Left;
-            visual.VerticalAlignment = VerticalAlignment.Top;
-            Grid.SetRow(visual, i / shape.Columns);
-            Grid.SetColumn(visual, i % shape.Columns);
-            grid.Children.Add(visual);
+            icons.Add(item.Icon);
         }
-
-        // v1.16.0：缩略区整体高亮。
-        // 用户要求：悬浮时出现一个「同时框住 4 个小图标」的高亮框，
-        // **尺寸与普通图标的选择框完全一致**（一个图标格 = IconSize），
-        // 圆角则与卡片圆角同步（clamp 到格子边长的一半，否则 60px 圆角会画成圆形）。
-        // 这样 4 个小图标在视觉上被当成「一个图标」，不会逐个亮起来。
-        var highlight = new Border
-        {
-            Width = metrics.IconSize,
-            Height = metrics.IconSize,
-            CornerRadius = new CornerRadius(
-                GridLayoutCalculator.ThumbnailHighlightRadius(metrics.CornerRadius, metrics.IconSize)),
-            Background = Brushes.Transparent,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        highlight.Child = grid;
 
         Brush hoverBrush = _palette?.TileHover
                            ?? (Brush)Application.Current.Resources["TileHoverBrush"];
-        border.MouseEnter += (_, _) => highlight.Background = hoverBrush;
-        border.MouseLeave += (_, _) => highlight.Background = Brushes.Transparent;
+        string tip = hiddenCount > 0 ? $"还有 {hiddenCount} 个，单击展开全部" : "单击展开全部";
 
-        border.Child = highlight;
-        border.MouseLeftButtonUp += (_, e) =>
-        {
-            ExpandRequested?.Invoke(_folder!);
-            e.Handled = true;
-        };
-        return border;
+        var tile = new ThumbnailGroupTile(icons, metrics, _mask, hoverBrush, tip);
+        tile.ExpandRequested += () => ExpandRequested?.Invoke(_folder!);
+        return tile;
     }
 
     private void EnsureIcon(IconReference item)
@@ -1143,6 +1049,29 @@ public partial class BigFolderCard : UserControl
         return null;
     }
 
+    /// <summary>
+    /// 祖先链上是否有缩放把手或缩略区瓦片（v1.16.1）。
+    /// 与 <see cref="FindAncestor{T}"/> 的区别：不在第一层边界就停，而是一路走到 CardBorder，
+    /// 因此「缩略区里套了几层容器」都不会漏判。
+    /// </summary>
+    private bool IsInResizeGripOrThumbnail(DependencyObject node)
+    {
+        DependencyObject? current = node;
+        while (current is not null && !ReferenceEquals(current, CardBorder))
+        {
+            if (current is Border border &&
+                (ResizeGrips.Children.Contains(border) ||
+                 string.Equals(border.Tag as string, "ThumbnailGroup", StringComparison.Ordinal)))
+                return true;
+
+            // VisualTreeHelper.GetParent 对不在视觉树里的对象会抛异常，先挡掉。
+            current = current is Visual or System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(current)
+                : LogicalTreeHelper.GetParent(current);
+        }
+        return false;
+    }
+
     private void OnCardDragOver(object sender, DragEventArgs e)
     {
         if (_locked || !e.Data.GetDataPresent(DataFormats.FileDrop))
@@ -1199,9 +1128,12 @@ public partial class BigFolderCard : UserControl
         if (_folder is null || _renaming || _locked || e.ChangedButton != MouseButton.Left || e.ClickCount > 1) return;
         if (e.OriginalSource is not DependencyObject source) return;
         if (FindAncestor<IconTile>(source) is not null) return;
-        if (FindAncestor<Border>(source) is Border border &&
-            (ResizeGrips.Children.Contains(border) || string.Equals(border.Tag as string, "ThumbnailGroup", StringComparison.Ordinal)))
-            return;
+        // v1.16.1：缩略区 / 缩放把手从按下起就不参与整卡拖动。
+        // 旧写法只看「最近的 Border」，而 v1.16.0 的缩略区里又套了一层无标记的
+        // 高亮 Border，判断永远命中内层、于是按下缩略区仍会进入拖动准备态
+        // （松手展开的同时留下 _movePressed 残留，手一抖就变成拖卡片）。
+        // 改成沿祖先链一路向上找到 CardBorder，嵌套几层都能认出来。
+        if (IsInResizeGripOrThumbnail(source)) return;
 
         var point = e.GetPosition(CardBorder);
         if (IsInResizeZone(point)) return;

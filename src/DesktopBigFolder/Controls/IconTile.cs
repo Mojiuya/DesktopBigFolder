@@ -51,7 +51,9 @@ public sealed class IconTile : Border
         Item = item;
         Width = tileSize;
         Height = tileSize;
-        CornerRadius = new CornerRadius(Math.Max(8, cornerRadius * 0.55));
+        // v1.16.1：圆角统一由 GridLayoutCalculator.TileCornerRadius 给值，
+        // 与缩略区瓦片、拖动落点框同源——三处不会再各画一个尺寸。
+        CornerRadius = new CornerRadius(GridLayoutCalculator.TileCornerRadius(cornerRadius));
         Background = Brushes.Transparent;
         Cursor = Cursors.Hand;
         SnapsToDevicePixels = true;

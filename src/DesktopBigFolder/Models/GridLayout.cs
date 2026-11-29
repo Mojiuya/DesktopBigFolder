@@ -193,14 +193,18 @@ public static class GridLayoutCalculator
     }
 
     /// <summary>
-    /// v1.16.0：缩略区整体高亮框的圆角。
+    /// 图标格（以及盖在格上的高亮块、落点框）的统一圆角。
     ///
-    /// 规则来自用户要求：高亮框的外沿与普通图标选择框同样大（一个脚位），
-    /// 圆角则与卡片圆角保持一致，改卡片圆角时这里自动跟着变。
-    /// 唯一约束是圆角不能超过边长的一半，否则 60px 圆角的卡片会把格子画成圆形。
+    /// v1.16.1：以前三处各写一套（图标瓦片 max(8, 0.55×圆角)、缩略区 min(圆角, 半边长)、
+    /// 落点框又抄了一遍），结果缩略区的高亮块和普通图标差一大圈。现在只留这一个来源：
+    /// 0.55 倍卡片圆角，最小 8 —— 与 <c>IconTile</c> 的瓦片完全一致，
+    /// 卡片圆角改大改小、缩略区与普通图标都同步。
     /// </summary>
-    public static double ThumbnailHighlightRadius(double cornerRadius, double iconSize)
-        => Math.Max(0, Math.Min(cornerRadius, Math.Max(0, iconSize) / 2));
+    public static double TileCornerRadius(double cornerRadius)
+    {
+        if (!double.IsFinite(cornerRadius) || cornerRadius <= 0) return 8;
+        return Math.Max(8, cornerRadius * 0.55);
+    }
 
     /// <summary>
     /// 根据鼠标拖拽的像素增量推导行列数，供 C1 尺寸调整使用。

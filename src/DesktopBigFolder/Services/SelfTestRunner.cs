@@ -5,6 +5,11 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Windows;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using DesktopBigFolder.Controls;
 using DesktopBigFolder.Models;
 using DesktopBigFolder.Views;
 
@@ -755,18 +760,54 @@ internal static class SelfTestRunner
             ConfigService.Normalize(inPlaceCfg);
             Check("v15.3 InPlace 模型不被 Normalize 改写", inPlaceCfg.StorageMode == StorageModel.InPlace);
 
-            // ---- v1.16.0：缩略区整体高亮的圆角规则 ----
-            // 尺寸固定为一个图标脚位（IconSize），圆角跟卡片走；只有超过半边长才钳制，
-            // 否则 60px 圆角的卡片会把 56px 的格子画成圆形。
-            Check("v16 缩略区高亮圆角跟随卡片圆角",
-                Math.Abs(GridLayoutCalculator.ThumbnailHighlightRadius(24, 56) - 24) < 0.01,
-                $"{GridLayoutCalculator.ThumbnailHighlightRadius(24, 56):0.##}");
-            Check("v16 大圆角时高亮圆角钳到半边长",
-                Math.Abs(GridLayoutCalculator.ThumbnailHighlightRadius(60, 56) - 28) < 0.01,
-                $"{GridLayoutCalculator.ThumbnailHighlightRadius(60, 56):0.##}");
-            Check("v16 高亮圆角不让负值漏过去",
-                GridLayoutCalculator.ThumbnailHighlightRadius(-5, 56) == 0 &&
-                GridLayoutCalculator.ThumbnailHighlightRadius(24, 0) == 0);
+            // ---- v1.16.1：缩略区瓦片必须和普通图标瓦片是「同一块格子」----
+            // v1.16.0 的高亮块只有 IconSize（图标字形大小，约 56），而普通图标瓦片是
+            // CellSize − Gap（约 94）——鼠标落在格里但不在正中那块小的上就没反馈，
+            // 看起来就是「悬浮缩略区不亮」。这里把几何与交互都钉住。
+            var thumbMetrics = CardMetrics.Calculate(3, 3, new Rect(0, 0, 1920, 1080), false);
+            double expectedTile = thumbMetrics.CellSize - thumbMetrics.Gap;
+            var thumbTile = new ThumbnailGroupTile(
+                Array.Empty<BitmapSource?>(), thumbMetrics, IconMask.None, Brushes.Red, "测试");
+            Check("v16.1 缩略区瓦片尺寸 = 一个图标格（不是图标字形大小）",
+                Math.Abs(thumbTile.Width - expectedTile) < 0.01 &&
+                Math.Abs(thumbTile.Height - expectedTile) < 0.01,
+                $"{thumbTile.Width:0.##} / 期望 {expectedTile:0.##}（IconSize={thumbMetrics.IconSize:0.##}）");
+            Check("v16.1 缩略区瓦片比 4 个小图标的内容块更大（格子才算命中区）",
+                expectedTile > thumbMetrics.IconSize + 1,
+                $"{expectedTile:0.##} vs {thumbMetrics.IconSize:0.##}");
+            Check("v16.1 缩略区圆角与普通图标同源",
+                Math.Abs(thumbTile.CornerRadius.TopLeft -
+                         GridLayoutCalculator.TileCornerRadius(thumbMetrics.CornerRadius)) < 0.01,
+                $"{thumbTile.CornerRadius.TopLeft:0.##}");
+            Check("v16.1 图标瓦片圆角规则 = max(8, 0.55×卡片圆角)",
+                Math.Abs(GridLayoutCalculator.TileCornerRadius(24) - 13.2) < 0.01 &&
+                Math.Abs(GridLayoutCalculator.TileCornerRadius(0) - 8) < 0.01 &&
+                Math.Abs(GridLayoutCalculator.TileCornerRadius(60) - 33) < 0.01,
+                $"{GridLayoutCalculator.TileCornerRadius(24):0.##} / {GridLayoutCalculator.TileCornerRadius(60):0.##}");
+
+            thumbTile.SetHovered(true);
+            Check("v16.1 悬浮缩略区时整块铺悬停底色",
+                thumbTile.IsHovered && ReferenceEquals(thumbTile.Background, Brushes.Red));
+            thumbTile.SetHovered(false);
+            Check("v16.1 移出缩略区后底色复原",
+                !thumbTile.IsHovered && ReferenceEquals(thumbTile.Background, Brushes.Transparent));
+
+            int expandCount = 0;
+            thumbTile.ExpandRequested += () => expandCount++;
+            thumbTile.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+            {
+                RoutedEvent = UIElement.MouseLeftButtonDownEvent
+            });
+            thumbTile.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+            {
+                RoutedEvent = UIElement.MouseLeftButtonUpEvent
+            });
+            Check("v16.1 在缩略区左键按下并松手即展开", expandCount == 1, $"expanded={expandCount}");
+            thumbTile.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
+            {
+                RoutedEvent = UIElement.MouseLeftButtonUpEvent
+            });
+            Check("v16.1 没按下过的松手不展开", expandCount == 1, $"expanded={expandCount}");
 
             // ---- v12.3：界面用语统一（只叫“大文件夹”）----
             var uiTexts = new[]
