@@ -99,7 +99,9 @@ internal sealed class ConfigService
         // v10：新增 StorageMode，条目从保管库迁到桌面同名真实文件夹（InPlace）。
         //      旧配置 incoming=9 时不做数据迁移，各条目的路径字段已足以表达位置。
         // v11：移除 BlurTaskbar（旧配置里的该字段反序列化时被忽略），新增 DisableAnimations。
-        config.SchemaVersion = 11;
+        // v12：表面形式与配色主题拆开（CardStyle），新增 CardOpacity / LiveBlurFps。
+        // v13：新增壁纸放置校准缓存（WallpaperOffsetX/Y + Stamp）。
+        config.SchemaVersion = 13;
         if (!Enum.IsDefined(config.StorageMode)) config.StorageMode = StorageModel.Vault;
         config.Folders ??= new List<BigFolderModel>();
         config.NameFontSize = NameStyle.Clamp(config.NameFontSize);
@@ -107,6 +109,19 @@ internal sealed class ConfigService
             config.NameFontFamily = "Segoe UI Variable Text";
         if (!Enum.IsDefined(config.CardTheme)) config.CardTheme = CardTheme.Light;
         if (!Enum.IsDefined(config.IconMask)) config.IconMask = IconMask.None;
+        // v1.18.0：旧配置（schema ≤ 11）里没有 CardStyle 字段，反序列化时该属性保持
+        // 初始化器给的 StaticBlur——这正好等于旧版本“玻璃 + 壁纸模糊”的实际观感，
+        // 升级后不会突然变成纯色。这里只防御“手改过的越界数字”。
+        if (!Enum.IsDefined(config.CardStyle)) config.CardStyle = CardStyle.StaticBlur;
+        config.CardOpacity = AppearanceLimits.ClampCardOpacity(config.CardOpacity);
+        config.LiveBlurFps = AppearanceLimits.ClampLiveBlurFps(config.LiveBlurFps);
+        // v1.19.0：壁纸放置偏移。手改配置时可能写入离谱数值，这里钳到 ±4096 DIP；
+        // 真正是否可用由 WallpaperPlacement.Restore 按“屏幕短边 25%”再判一次。
+        config.WallpaperOffsetX = double.IsFinite(config.WallpaperOffsetX)
+            ? Math.Clamp(config.WallpaperOffsetX, -4096, 4096) : 0;
+        config.WallpaperOffsetY = double.IsFinite(config.WallpaperOffsetY)
+            ? Math.Clamp(config.WallpaperOffsetY, -4096, 4096) : 0;
+        config.WallpaperOffsetStamp ??= string.Empty;
         // 托盘滑块允许 0–100，配置层统一存 0.0–1.0；NaN/Infinity 回落到“无背景”。
         config.NameBackgroundOpacity = double.IsFinite(config.NameBackgroundOpacity)
             ? Math.Clamp(config.NameBackgroundOpacity, 0.0, 1.0)

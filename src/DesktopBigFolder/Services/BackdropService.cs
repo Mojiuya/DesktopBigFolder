@@ -2,6 +2,12 @@
 // 说明：为全屏展开视图生成“整屏壁纸 → 一次高斯模糊”的背景位图。
 //       v1.17.0 起不再拼接任务栏：背景就是壁纸本身铺满整屏（含任务栏区域），
 //       因此展开后状态栏被同一张模糊壁纸覆盖，画面上不存在第二条边界。
+//
+// v1.20.1 回退（用户选择 A 方案）：v1.20.0 曾把数据源换成「壁纸层真实像素」
+// （WallpaperSurface 抓 DefView），理由是它能规避“注册表壁纸文件与屏幕不是同一张”。
+// 但 DefView 那一层里**画着桌面图标**——图标属于 SysListView32，与壁纸同层且无法分离，
+// 于是展开背景会把桌面图标一起模糊进来，用户明确不能接受。
+// 结论：展开背景只允许由壁纸文件本身合成；像素源只留给卡片瓦片（卡片区域平整，不受影响）。
 
 using System.IO;
 using System.Windows;
@@ -68,13 +74,8 @@ internal static class BackdropService
     private static BitmapSource? _result;
     private static int _wallpaperGen;
 
-    // v1.11.0：壁纸放置校准的平移量（DIP）。系统可能以“跨屏填充/居中”等模式放置壁纸，
-    // 只按 UniformToFill 预测会有几像素偏差，这里用桌面实际像素做一次配准。
-    private static double _offsetX;
-    private static double _offsetY;
-    private static bool _calibrationTried;
-    private static DateTime _lastCalibrationUtc = default;
-    private static readonly TimeSpan CalibrationRetryInterval = TimeSpan.FromSeconds(30);
+    // v1.19.0：壁纸放置偏移由 WallpaperPlacement 统一持有（展开背景与卡片瓦片共用），
+    // 这里不再维护自己的一份，避免两处各算一个偏移、对不上。
 
     /// <summary>
     /// v1.11.0：由宿主注入“当前所有卡片在屏幕上的矩形（DIP）”。
@@ -93,11 +94,20 @@ internal static class BackdropService
         _wallpaperTried = false;
         _framePlain = null;
         _frameSharp = null;
-        _offsetX = 0;
-        _offsetY = 0;
-        _calibrationTried = false;
-        _lastCalibrationUtc = default;
         // v1.16.0：结果缓存也要一起失效，否则换壁纸后仍会拿到旧图。
+        _result = null;
+        _resultKey = null;
+        _wallpaperGen++;
+    }
+
+    /// <summary>
+    /// v1.19.0：壁纸放置偏移变了（校准确认 / 屏幕几何变化 / 换壁纸）。
+    /// 只丢“由偏移派生”的合成缓存，壁纸解码位图还能复用。
+    /// </summary>
+    public static void InvalidatePlacement()
+    {
+        _framePlain = null;
+        _frameSharp = null;
         _result = null;
         _resultKey = null;
         _wallpaperGen++;
@@ -124,10 +134,6 @@ internal static class BackdropService
         _wallpaperTried = false;
         _framePlain = null;
         _frameSharp = null;
-        _offsetX = 0;
-        _offsetY = 0;
-        _calibrationTried = false;
-        _lastCalibrationUtc = default;
         // v1.16.0：壁纸换了，最终结果必然过期。
         _result = null;
         _resultKey = null;
@@ -232,202 +238,20 @@ internal static class BackdropService
         }
 
         if (_wallpaper is null && !_wallpaperTried) EnsureWallpaper(display);
-        EnsureCalibration(display);
+        // v1.19.0：放置偏移统一由 WallpaperPlacement 负责（卡片瓦片用的是同一份）。
+        // 启动时宿主已恢复过配置里的偏移，这里通常是一次零成本的 stamp 比对。
+        WallpaperPlacement.Ensure(display, CardsProvider?.Invoke());
 
         return sharp
-            ? _frameSharp ??= BuildFrame(display, _offsetX, _offsetY, sharp: true)
-            : _framePlain ??= BuildFrame(display, _offsetX, _offsetY);
-    }
-
-    /// <summary>
-    /// v1.11.0：一次性壁纸放置校准。
-    ///
-    /// 用 Progman 的 PrintWindow 抓“真实桌面”（只含壁纸与桌面图标，不含其它窗口），
-    /// 与“自己按 UniformToFill 合成的预测帧”做配准，求出平移到正确位置的偏移量。
-    /// 失败时保持 (0,0)，与旧行为一致。
-    /// </summary>
-    private static void EnsureCalibration(DisplayGeometry display)
-    {
-        if (_calibrationTried) return;
-        // 失败（多半是桌面被窗口占满）后按间隔重试：用户关掉窗口、再拖一下卡片即可恢复。
-        if (DateTime.UtcNow - _lastCalibrationUtc < CalibrationRetryInterval) return;
-        _lastCalibrationUtc = DateTime.UtcNow;
-        if (_wallpaper is null) return;
-
-        try
-        {
-            var probe = BuildFrame(display, 0, 0, sharp: false);
-            if (probe is null) return;
-            var actual = TryCaptureDesktop(display, out int capturedWidth, out int capturedHeight);
-            if (actual is null) return;
-
-            int maxShiftX = Math.Max(24, probe.Width / 6);
-            int maxShiftY = Math.Max(24, probe.Height / 6);
-
-            // 把卡片矩形从 DIP 换算到 probe（work）像素，供配准时排除。
-            List<Rect>? excluded = null;
-            var cards = CardsProvider?.Invoke();
-            if (cards is { Count: > 0 })
-            {
-                excluded = new List<Rect>(cards.Count);
-                foreach (var card in cards)
-                {
-                    if (card.IsEmpty) continue;
-                    double x = (card.Left - probe.Bounds.Left) / probe.Bounds.Width * probe.Width;
-                    double y = (card.Top - probe.Bounds.Top) / probe.Bounds.Height * probe.Height;
-                    double w = card.Width / probe.Bounds.Width * probe.Width;
-                    double h = card.Height / probe.Bounds.Height * probe.Height;
-                    if (w > 1 && h > 1) excluded.Add(new Rect(x, y, w, h));
-                }
-            }
-
-            var (dx, dy) = WallpaperAlignment.Estimate(
-                probe.Pixels, probe.Width, probe.Height,
-                actual, capturedWidth, capturedHeight,
-                maxShiftX, maxShiftY, excluded);
-
-            var dip = WallpaperAlignment.ToDip(dx, dy, probe.Bounds, probe.Width, probe.Height);
-            _offsetX = dip.X;
-            _offsetY = dip.Y;
-            bool reliable = Math.Abs(dip.X) > 0.5 || Math.Abs(dip.Y) > 0.5;
-            // 只有拿到非零偏移才算“校准完成”。返回 0 可能是“本来就对齐”，
-            // 也可能是“这次被窗口干扰”，按间隔继续重试即可，代价很低。
-            _calibrationTried = reliable;
-            if (reliable)
-            {
-                // 校准改变了合成位置：清掉已生成的帧，下次重新合成。
-                _framePlain = null;
-                _frameSharp = null;
-                LogService.Info($"壁纸校准：probe={probe.Width}×{probe.Height}, actual={capturedWidth}×{capturedHeight}, " +
-                                $"像素偏移=({dx},{dy}), DIP=({dip.X:0.#},{dip.Y:0.#})");
-            }
-        }
-        catch (Exception ex)
-        {
-            LogService.Warn($"壁纸校准失败：{ex.GetType().Name}");
-        }
-    }
-
-    /// <summary>
-    /// v1.11.0：抓“真实桌面”的像素（Progman 的 PrintWindow：壁纸 + 桌面图标，不含其它窗口），
-    /// 作为校准基准。先打印到 Progman 全尺寸位图，再用 BitBlt 裁出本显示器那一块。
-    ///
-    /// 注意：这里抓屏**只用于校准**（比对壁纸摆放位置），不参与背景合成，
-    /// 因此展开视图不会再出现桌面图标或任务栏的内容。
-    /// </summary>
-    private static byte[]? TryCaptureDesktop(DisplayGeometry display, out int width, out int height)
-    {
-        width = 0;
-        height = 0;
-        IntPtr screenDc = IntPtr.Zero, fullDc = IntPtr.Zero, fullBmp = IntPtr.Zero, fullPrev = IntPtr.Zero;
-        IntPtr outDc = IntPtr.Zero, outBmp = IntPtr.Zero, outPrev = IntPtr.Zero;
-        try
-        {
-            var progman = NativeMethods.FindWindow("Progman", null);
-            if (progman == IntPtr.Zero)
-            {
-                LogService.Warn("壁纸校准：找不到 Progman。");
-                return null;
-            }
-            if (!NativeMethods.GetWindowRect(progman, out var windowRect) ||
-                windowRect.Width < 64 || windowRect.Height < 64) return null;
-
-            double scale = display.DpiScale > 0 ? display.DpiScale : 1;
-            width = (int)Math.Round(display.BoundsDip.Width * scale);
-            height = (int)Math.Round(display.BoundsDip.Height * scale);
-            int offsetX = (int)Math.Round(display.BoundsDip.X * scale) - windowRect.Left;
-            int offsetY = (int)Math.Round(display.BoundsDip.Y * scale) - windowRect.Top;
-            if (width < 64 || height < 64 || offsetX < 0 || offsetY < 0) return null;
-            if (offsetX + width > windowRect.Width || offsetY + height > windowRect.Height) return null;
-
-            screenDc = NativeMethods.GetDC(IntPtr.Zero);
-            if (screenDc == IntPtr.Zero) return null;
-
-            fullDc = NativeMethods.CreateCompatibleDC(screenDc);
-            fullBmp = NativeMethods.CreateCompatibleBitmap(screenDc, windowRect.Width, windowRect.Height);
-            if (fullDc == IntPtr.Zero || fullBmp == IntPtr.Zero) return null;
-            fullPrev = NativeMethods.SelectObject(fullDc, fullBmp);
-
-            // 桌面窗口上 PrintWindow 有时返回 false 但内容已经画进 DC（实测 Win11 + DWM），
-            // 因此这里不拿返回值当判据，改看最终像素是否有效。
-            bool printed = NativeMethods.PrintWindow(progman, fullDc, NativeMethods.PW_RENDERFULLCONTENT);
-
-            outDc = NativeMethods.CreateCompatibleDC(screenDc);
-            outBmp = NativeMethods.CreateCompatibleBitmap(screenDc, width, height);
-            if (outDc == IntPtr.Zero || outBmp == IntPtr.Zero) return null;
-            outPrev = NativeMethods.SelectObject(outDc, outBmp);
-
-            if (!NativeMethods.BitBlt(outDc, 0, 0, width, height, fullDc, offsetX, offsetY, NativeMethods.SRCCOPY))
-            {
-                LogService.Warn("壁纸校准：BitBlt 裁剪失败。");
-                return null;
-            }
-
-            var info = new NativeMethods.BITMAPINFO
-            {
-                bmiHeader = new NativeMethods.BITMAPINFOHEADER
-                {
-                    biSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.BITMAPINFOHEADER>(),
-                    biWidth = width,
-                    biHeight = -height,
-                    biPlanes = 1,
-                    biBitCount = 32,
-                    biCompression = 0
-                }
-            };
-
-            var buffer = new byte[width * height * 4];
-            int lines = NativeMethods.GetDIBits(outDc, outBmp, 0, (uint)height, buffer,
-                ref info, NativeMethods.DIB_RGB_COLORS);
-            if (lines == 0 || LooksBlank(buffer))
-            {
-                // 回退：直接抓屏幕对应区域。会含桌面图标与其它窗口，但配准只取“平滑点”，
-                // 且 Estimate 带“改善不显著就不动”的门槛，最坏也只是保持默认对齐。
-                LogService.Warn($"壁纸校准：PrintWindow 结果无效（ret={printed}, lines={lines}, " +
-                                $"progman=0x{progman:X}），改用屏幕抓取。");
-                return ScreenCapture.CaptureBgra(
-                    (int)Math.Round(display.BoundsDip.X * scale),
-                    (int)Math.Round(display.BoundsDip.Y * scale),
-                    width, height, out _);
-            }
-            return buffer;
-        }
-        catch (Exception ex)
-        {
-            LogService.Warn($"壁纸校准抓取异常：{ex.GetType().Name}");
-            return null;
-        }
-        finally
-        {
-            if (outDc != IntPtr.Zero && outPrev != IntPtr.Zero) NativeMethods.SelectObject(outDc, outPrev);
-            if (outBmp != IntPtr.Zero) NativeMethods.DeleteObject(outBmp);
-            if (outDc != IntPtr.Zero) NativeMethods.DeleteDC(outDc);
-            if (fullDc != IntPtr.Zero && fullPrev != IntPtr.Zero) NativeMethods.SelectObject(fullDc, fullPrev);
-            if (fullBmp != IntPtr.Zero) NativeMethods.DeleteObject(fullBmp);
-            if (fullDc != IntPtr.Zero) NativeMethods.DeleteDC(fullDc);
-            if (screenDc != IntPtr.Zero) NativeMethods.ReleaseDC(IntPtr.Zero, screenDc);
-        }
-    }
-
-    /// <summary>抓取结果是否几乎全黑（PrintWindow 没画上内容的典型表现）。</summary>
-    private static bool LooksBlank(byte[] pixels)
-    {
-        if (pixels.Length < 16) return true;
-        int step = Math.Max(4, (pixels.Length / 4096) / 4 * 4);
-        int samples = 0, dark = 0;
-        for (int i = 0; i + 3 < pixels.Length; i += step)
-        {
-            samples++;
-            if (pixels[i] < 10 && pixels[i + 1] < 10 && pixels[i + 2] < 10) dark++;
-        }
-        return samples > 0 && dark >= samples * 0.95;
+            ? _frameSharp ??= BuildFrame(display, sharp: true)
+            : _framePlain ??= BuildFrame(display);
     }
 
     /// <summary>
     /// 把壁纸画进一张整屏位图（含任务栏区域，全屏一张图，不做任何拼接）。
     /// 绘制坐标用 DIP 的“屏幕内相对坐标”，最后整体缩放到合成分辨率。
     /// </summary>
-    private static Frame? BuildFrame(DisplayGeometry display, double offsetX, double offsetY, bool sharp = false)
+    private static Frame? BuildFrame(DisplayGeometry display, bool sharp = false)
     {
         var bounds = display.BoundsDip;
         if (bounds.Width < 64 || bounds.Height < 64) return null;
@@ -441,15 +265,10 @@ internal static class BackdropService
 
             if (_wallpaper is { PixelWidth: > 0, PixelHeight: > 0 } wallpaper)
             {
-                // UniformToFill：按整屏比例放大到刚好铺满，多出来的部分居中裁掉。
-                double fill = Math.Max(bounds.Width / wallpaper.PixelWidth, bounds.Height / wallpaper.PixelHeight);
-                double width = wallpaper.PixelWidth * fill;
-                double height = wallpaper.PixelHeight * fill;
-                // v1.11.0：加上校准偏移，复刻系统实际的放置（见 EnsureCalibration）。
-                dc.DrawImage(wallpaper, new Rect(
-                    (bounds.Width - width) / 2 + offsetX,
-                    (bounds.Height - height) / 2 + offsetY,
-                    width, height));
+                // v1.19.0：放置矩形统一从 WallpaperPlacement 取（等比铺满 + 居中 + 校准偏移），
+                // 与卡片玻璃瓦片用的是同一个函数，避免两处算法漂移。
+                dc.DrawImage(wallpaper,
+                    WallpaperPlacement.Place(bounds, wallpaper.PixelWidth, wallpaper.PixelHeight));
             }
             else
             {

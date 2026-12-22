@@ -33,6 +33,15 @@ internal static class UiText
     public const string IconShape = "图标形状";
     public const string ThemeMenu = "大文件夹主题";
 
+    /// <summary>
+    /// v1.18.0：表面形式（纯色 / 静态模糊 / 实时模糊）。
+    /// 与“大文件夹主题”正交：主题管颜色，形式管材质。
+    /// </summary>
+    public const string CardStyleMenu = "大文件夹形式";
+
+    /// <summary>v1.18.0：纯色形态的底色不透明度（0–100%），只影响底色。</summary>
+    public const string CardOpacity = "大文件夹透明度";
+
     /// <summary>v1.17.0：关闭所有动效。</summary>
     public const string DisableAnimations = "关闭所有动效";
     public const string NameSizeMenu = "大文件夹名称大小";

@@ -7,7 +7,7 @@
 ; ============================================================
 
 #define MyAppName "大文件夹"
-#define MyAppVersion "1.17.0"
+#define MyAppVersion "1.20.1"
 #define MyAppPublisher "DesktopBigFolder"
 #define MyAppExeName "DesktopBigFolder.exe"
 #define MyAppId "{{0AA9D7A7-2CA1-46A0-9D04-72020C9BBBD9}"
@@ -46,7 +46,11 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 ShowLanguageDialog=no
-CloseApplications=yes
+; 关闭 Inno 自带的 Restart Manager 处理。
+; 托盘常驻程序不响应 WM_CLOSE，RM 会判定“无法自动关闭所有应用程序”并弹框，
+; 用户必须手动去托盘退出才能继续——这正是要消除的交互。
+; 现在完全交给 [Code] 的 StopDesktopBigFolder：优雅退出 → 轮询 → 强杀 → 校验。
+CloseApplications=no
 RestartApplications=no
 ; Inno 6.0.5 在部分系统上无法直接读取中文文件名；package.ps1 会先生成 ASCII 临时副本。
 InfoBeforeFile=install-notes.txt
@@ -65,7 +69,9 @@ Name: "startup"; Description: "开机时自动启动（推荐）"; GroupDescript
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "快捷方式："; Flags: checkedonce
 
 [Files]
-Source: "..\dist\publish\DesktopBigFolder.exe"; DestDir: "{app}"; Flags: ignoreversion
+; restartreplace：万一旧进程无法结束（被杀软保护、句柄残留等极端情况），
+; Inno 会把替换排到下次重启，安装本身照常完成，不会卡在“请先关闭程序”。
+Source: "..\dist\publish\DesktopBigFolder.exe"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion isreadme
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -95,8 +101,8 @@ Root: HKLM; Subkey: "Software\Classes\DesktopBackground\Shell\DesktopBigFolder\c
 ; 或内置管理员账户），主程序会自己检测提权并通过资源管理器以普通权限重启一次。
 ; 该重启命令**只能**给 explorer.exe 传 exe 路径本身——多传开关会让 explorer 解析失败，
 ; 退回打开“文档”文件夹（v1.4.1 及更早版本的实际表现）。主程序内已修正，安装器无需改动。
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--register-startup={code:StartupFlag}"; WorkingDir: "{app}"; Flags: runhidden runasoriginaluser
-Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--register-startup={code:StartupFlag}"; WorkingDir: "{app}"; Flags: runhidden runasoriginaluser; Check: CanLaunchAfterInstall
+Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: CanLaunchAfterInstall
 
 [UninstallRun]
 ; 兜底：即使 CurUninstallStepChanged 里的 StopDesktopBigFolder 因异常未执行，
@@ -111,6 +117,10 @@ Type: filesandordirs; Name: "{app}\logs"
 Type: filesandordirs; Name: "{app}\icon-cache"
 
 [Code]
+var
+  // 旧进程没能被结束：本次安装把文件替换排到了重启，完成页不能再启动旧程序。
+  GStopFailed: Boolean;
+
 // 判断“大文件夹”主程序是否仍在运行。
 // 只按镜像名匹配；本产品进程名固定，不会误伤其它程序。
 function IsAppRunning(): Boolean;
@@ -125,9 +135,12 @@ begin
 end;
 
 // 结束所有“大文件夹”进程，供安装覆盖前与卸载删除前调用。
-// 顺序：① 用已安装版本自己的 --shutdown 请求优雅退出（会还原保管库、注销托盘图标）
-//       ② 最多等 10 秒（20 × 500ms）
-//       ③ 仍有残留才 taskkill /F /T 强制结束（/T 一并结束其子进程）
+// 顺序：① 用已安装版本自己的 --shutdown 请求优雅退出（还原保管库、注销托盘图标、
+//          等其它实例清干净），这一步最干净，正常情况下走到这里就够了；
+//       ② 最多等 8 秒（16 × 500ms）；
+//       ③ 仍有残留才 taskkill /F /T 强制结束（/T 一并结束其子进程，
+//          包括提权重启期间的中间进程）；
+//       ④ 强制结束后再等 2 秒确认进程表真的干净了才返回。
 // 返回 True 表示最终确认没有残留进程。
 function StopDesktopBigFolder(const AppDir: String): Boolean;
 var
@@ -142,12 +155,14 @@ begin
 
   // 旧版本可能不认识 --shutdown（或该参数曾只发 IPC 不等待），
   // 因此这里不依赖它的退出码，只借它触发一次尽量干净的退出。
+  // 注意：{app} 在安装阶段指向“本次安装目录”，升级场景下就是旧版所在目录；
+  // 如果用户之前是便携版（装在别处），这条会静默跳过，由下面的强杀兜底。
   ShutdownExe := AppDir + '\DesktopBigFolder.exe';
   if FileExists(ShutdownExe) then
     Exec(ShutdownExe, '--shutdown', AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
   Attempts := 0;
-  while (Attempts < 20) and IsAppRunning() do
+  while (Attempts < 16) and IsAppRunning() do
   begin
     Sleep(500);
     Attempts := Attempts + 1;
@@ -157,22 +172,43 @@ begin
   begin
     Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM DesktopBigFolder.exe',
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Sleep(700);
+    // 强杀是异步的：句柄与镜像映射释放需要一点时间，立刻复制文件仍会报“正在使用”。
+    Sleep(1200);
   end;
 
   Result := not IsAppRunning();
 end;
 
 // 安装/覆盖安装：在复制文件之前结束旧进程。
-// 过去依赖 CloseApplications 的 Restart Manager 检测，托盘程序常不响应 WM_CLOSE，
-// 于是安装器弹出“无法自动关闭所有应用程序，请先终止进程”。这里改为主动处理。
-// 返回非空字符串 = 中止安装并显示该消息。
+// 这里**不再**因为“杀不掉”而中止安装——那等于强迫用户先去托盘手动退出，
+// 正是本次要消除的交互。杀不掉时交给 [Files] 的 restartreplace：
+// Inno 把替换排到下次重启，安装照常完成，只是新版本要重启后才生效。
+// 返回非空字符串 = 中止安装并显示该消息（仅在用户明确选择取消时）。
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
-  if not StopDesktopBigFolder(ExpandConstant('{app}')) then
-    Result := '无法结束正在运行的“大文件夹”进程，安装已中止。' + #13#10 +
-              '请从任务栏托盘图标右键选择“退出”，或结束任务管理器中的 DesktopBigFolder.exe 后重试。';
+  GStopFailed := False;
+
+  if StopDesktopBigFolder(ExpandConstant('{app}')) then
+    exit;
+
+  GStopFailed := True;
+  // 失败也继续，但要让用户知道“装完要重启才生效”，并给一次反悔机会。
+  // 静默安装没有交互界面，默认继续（默认按钮 = 是）。
+  if SuppressibleMsgBox('未能自动结束正在运行的“大文件夹”。' + #13#10 + #13#10 +
+      '安装仍会继续，但新版本要等到下次重启后才会生效。是否继续安装？',
+      mbConfirmation, MB_YESNO, IDYES) = IDNO then
+  begin
+    Result := '安装已取消：正在运行的“大文件夹”未能被自动结束。' + #13#10 +
+              '请从任务栏托盘图标右键选择“退出”，然后重新运行安装包。';
+  end;
+end;
+
+// 结束失败时不要启动程序：那时 {app}\DesktopBigFolder.exe 还是旧版本，
+// 启动它就等于把旧版又拉起来一次。
+function CanLaunchAfterInstall(): Boolean;
+begin
+  Result := not GStopFailed;
 end;
 
 // F1/N5：把安装向导里的“开机启动”任务转换为原用户 Run 的写入/删除参数。

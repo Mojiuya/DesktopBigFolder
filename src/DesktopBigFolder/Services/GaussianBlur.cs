@@ -32,14 +32,22 @@ internal static class GaussianBlur
     /// </summary>
     /// <param name="pixels">BGRA32 像素，长度必须 = width × height × 4。</param>
     /// <param name="radius">模糊半径（与 pixels 同单位的像素数）；≤0.2 视为不模糊。</param>
-    public static void Apply(byte[] pixels, int width, int height, double radius)
+    /// <param name="scratch">
+    /// v1.18.0：可选的临时缓冲，长度需 ≥ pixels.Length。
+    /// 实时模糊每帧要糊 9 张卡片，若每次都 new 一块同尺寸缓冲，几十 KB 的数组会直接进
+    /// 大对象堆，长时间运行会造成明显的内存抖动。由调用方持有一块缓冲反复使用即可。
+    /// 传 null 时行为与旧版本完全一致（内部自行分配）。
+    /// </param>
+    public static void Apply(byte[] pixels, int width, int height, double radius, byte[]? scratch = null)
     {
         if (pixels is null || width <= 0 || height <= 0) return;
         if (pixels.Length < width * height * 4) return;
         if (!double.IsFinite(radius) || radius <= 0.2) return;
 
         var sizes = BoxSizes(SigmaFor(radius), BoxPasses);
-        var temp = new byte[pixels.Length];
+        var temp = scratch is not null && scratch.Length >= pixels.Length
+            ? scratch
+            : new byte[pixels.Length];
         // 每一轮都做「水平 → temp，垂直 → pixels」的完整往返。
         // 垂直方向不能就地做：滑动窗口在写第 y 行之后还要读第 y−r 行，那一行已被覆盖。
         foreach (int size in sizes)

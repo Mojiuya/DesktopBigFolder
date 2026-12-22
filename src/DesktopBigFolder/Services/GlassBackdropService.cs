@@ -12,6 +12,7 @@ using System.IO;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using DesktopBigFolder.Native;
 
 namespace DesktopBigFolder.Services;
 
@@ -36,6 +37,8 @@ internal static class GlassBackdropService
     private static string _stamp = string.Empty;
     private static bool _tried;
     private static double _tileBlur = -1;
+    /// <summary>生成瓦片时用的壁纸放置偏移；变了就要重建。</summary>
+    private static Vector _tileOffset;
 
     /// <summary>壁纸变化时调用；下一次 Get 会重新解码。</summary>
     public static void Invalidate()
@@ -45,6 +48,7 @@ internal static class GlassBackdropService
         _stamp = string.Empty;
         _tried = false;
         _tileBlur = -1;
+        _tileOffset = default;
     }
 
     /// <summary>
@@ -64,12 +68,16 @@ internal static class GlassBackdropService
 
         // 模糊强度按步进取整后作缓存键：拖滑块时只在整数档位变化时重建瓦片。
         double tileBlur = Math.Round(blurDip, 0) * BlurPerDip;
+        // 壁纸放置偏移也是瓦片内容的一部分：偏移变了必须重绘，否则还是错位的旧图。
+        var offset = WallpaperPlacement.OffsetFor(bounds);
         var stamp = Stamp();
-        if (!_tried || stamp != _stamp || Math.Abs(tileBlur - _tileBlur) > 0.001)
+        if (!_tried || stamp != _stamp || offset != _tileOffset ||
+            Math.Abs(tileBlur - _tileBlur) > 0.001)
         {
             _tried = true;
             _stamp = stamp;
             _tileBlur = tileBlur;
+            _tileOffset = offset;
             _tile = Build(bounds, tileBlur);
             _screen = bounds;
         }
@@ -88,12 +96,21 @@ internal static class GlassBackdropService
     {
         try
         {
-            var path = WallpaperWatcher.GetWallpaperPath();
-            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
-
             int tw = Math.Max(48, (int)Math.Min(MaxTileWidth, Math.Round(bounds.Width / Downscale)));
             double scale = tw / bounds.Width;
             int th = Math.Max(32, (int)Math.Round(bounds.Height * scale));
+
+            // v1.20.0：优先取屏幕真实像素。抓到的就是屏幕画面，归一化 Viewbox 取块
+            // 天然等于屏幕坐标，不再需要 cover 与偏移推算（那条路已反复证明不可靠）。
+            int screenWidth = Math.Max(1, NativeMethods.GetSystemMetrics(0));
+            int screenHeight = Math.Max(1, NativeMethods.GetSystemMetrics(1));
+            var surface = WallpaperSurface.TryCapture(screenWidth, screenHeight, out string surfaceReason);
+            if (surface is not null) return BuildFromSurface(surface, tw, th, tileBlur);
+
+            LogService.Warn($"壁纸层抓取不可用，退回壁纸文件：{surfaceReason}");
+
+            var path = WallpaperWatcher.GetWallpaperPath();
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
 
             var image = new BitmapImage();
             image.BeginInit();
@@ -109,18 +126,18 @@ internal static class GlassBackdropService
             }
             image.Freeze();
 
-            // cover：壁纸按“填满屏幕”缩放并居中裁切，与 Windows 默认的填充模式一致。
-            double fill = Math.Max(bounds.Width / image.PixelWidth, bounds.Height / image.PixelHeight);
-            double dw = image.PixelWidth * fill;
-            double dh = image.PixelHeight * fill;
+            // v1.19.0：放置矩形统一由 WallpaperPlacement 计算（等比铺满 + 居中 + 校准偏移）。
+            // 这是本次修复的核心：卡片此前只用“居中裁切”，漏掉了系统实际放置的平移，
+            // 于是卡片里的模糊与真实壁纸整体错开（本机实测竖直方向 82px）。
+            var placement = WallpaperPlacement.Place(bounds, image.PixelWidth, image.PixelHeight);
             var visual = new DrawingVisual();
             using (var dc = visual.RenderOpen())
             {
                 dc.DrawImage(image, new Rect(
-                    (bounds.Width - dw) / 2 * scale,
-                    (bounds.Height - dh) / 2 * scale,
-                    dw * scale,
-                    dh * scale));
+                    placement.X * scale,
+                    placement.Y * scale,
+                    placement.Width * scale,
+                    placement.Height * scale));
             }
 
             var rtb = new RenderTargetBitmap(tw, th, 96, 96, PixelFormats.Pbgra32);
@@ -145,5 +162,38 @@ internal static class GlassBackdropService
             LogService.Warn($"玻璃瓦片生成失败，卡片退回纯色调：{ex.GetType().Name}");
             return null;
         }
+    }
+
+    /// <summary>
+    /// v1.20.0：由壁纸层真实像素直接生成瓦片。
+    /// 抓到的图就是整块屏幕，缩到瓦片尺寸即可；不做任何裁切/偏移运算。
+    /// </summary>
+    private static BitmapSource BuildFromSurface(WallpaperSurface.Capture capture,
+        int width, int height, double tileBlur)
+    {
+        var source = BitmapSource.Create(capture.Width, capture.Height, 96, 96,
+            PixelFormats.Bgra32, null, capture.Pixels, capture.Stride);
+        source.Freeze();
+
+        var visual = new DrawingVisual();
+        using (var dc = visual.RenderOpen())
+            dc.DrawImage(source, new Rect(0, 0, width, height));
+
+        var target = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        target.Render(visual);
+        target.Freeze();
+
+        int stride = width * 4;
+        var pixels = new byte[stride * height];
+        target.CopyPixels(pixels, stride, 0);
+        // 两次模糊与文件路径保持一致：一次去细节，一次拉软过渡。
+        GaussianBlur.Apply(pixels, width, height, tileBlur);
+        GaussianBlur.Apply(pixels, width, height, tileBlur);
+
+        var result = BitmapSource.Create(width, height, 96, 96, PixelFormats.Pbgra32,
+            null, pixels, stride);
+        result.Freeze();
+        LogService.Info($"玻璃瓦片已生成（壁纸层像素）：{width}×{height}");
+        return result;
     }
 }

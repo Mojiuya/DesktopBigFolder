@@ -31,6 +31,12 @@ internal sealed class TrayMenuState
     /// <summary>v1.9.0：四种卡片主题之一。</summary>
     public CardTheme Theme { get; init; } = CardTheme.Light;
 
+    /// <summary>v1.18.0：表面形式（纯色 / 静态模糊 / 实时模糊）。</summary>
+    public CardStyle Style { get; init; } = CardStyle.StaticBlur;
+
+    /// <summary>v1.18.0：纯色形态的底色不透明度（0–1）。</summary>
+    public double CardOpacity { get; init; } = AppearanceLimits.DefaultCardOpacity;
+
     /// <summary>v1.9.0：图标遮罩形状。</summary>
     public IconMask IconMask { get; init; }
 
@@ -110,6 +116,8 @@ internal sealed class TrayIconService : IDisposable
     public event Action<double>? NameFontSizeRequested;
     public event Action<string>? NameFontFamilyRequested;
     public event Action<CardTheme>? CardThemeRequested;
+    public event Action<CardStyle>? CardStyleRequested;
+    public event Action<double>? CardOpacityRequested;
     public event Action<IconMask>? IconMaskRequested;
     public event Action<double>? NameBackgroundOpacityRequested;
     public event Action<double>? PanelBlurRadiusRequested;
@@ -574,6 +582,8 @@ internal sealed class TrayIconService : IDisposable
         menu.Items.Add(new Separator());
 
         // v1.9.0（需求 3）：四种主题。皮肤已移除，只剩这一套“大文件夹”外观。
+        // v1.18.0：形式（材质）排在主题（配色）之前——先定“是纯色还是模糊”，再定颜色。
+        menu.Items.Add(BuildStyleMenu(state));
         menu.Items.Add(BuildThemeMenu(state));
 
         // v1.17.0：图标形状与三个滑块归为同一组（需求 6），组前后各一条分割线。
@@ -582,6 +592,8 @@ internal sealed class TrayIconService : IDisposable
         menu.Items.Add(BuildNameBackgroundMenu(state));
         menu.Items.Add(BuildCornerRadiusMenu(state));
         menu.Items.Add(BuildBlurMenu(state));
+        // v1.18.0：透明度只对纯色形态有意义，非纯色时置灰（仍显示，避免用户找不到）。
+        menu.Items.Add(BuildCardOpacityMenu(state));
         menu.Items.Add(new Separator());
 
         // v1.17.0：关闭所有动效（排在其他整体开关之前）。
@@ -678,6 +690,61 @@ internal sealed class TrayIconService : IDisposable
         CardTheme.Wallpaper => "自动壁纸取色",
         _ => "浅色"
     };
+
+    /// <summary>
+    /// v1.18.0：表面形式三选一（纯色 / 静态模糊 / 实时模糊）。
+    ///
+    /// 三种形式互斥：静态模糊与实时模糊不会同时生效。实时模糊默认不开——
+    /// 它要持续抓屏与模糊，是三者里唯一有明显持续开销的选项。
+    /// </summary>
+    private MenuItem BuildStyleMenu(TrayMenuState state)
+    {
+        var parent = new MenuItem { Header = UiText.CardStyleMenu };
+        MenuValue.SetValue(parent, StyleName(state.Style));
+        AddStyleItem(parent, state, "纯色", CardStyle.Solid);
+        AddStyleItem(parent, state, "静态模糊", CardStyle.StaticBlur);
+        AddStyleItem(parent, state, "实时模糊（动态壁纸可用）", CardStyle.LiveBlur);
+        return parent;
+    }
+
+    /// <summary>表面形式的中文名（子菜单父项的“当前值”用它显示）。</summary>
+    private static string StyleName(CardStyle style) => style switch
+    {
+        CardStyle.Solid => "纯色",
+        CardStyle.LiveBlur => "实时模糊",
+        _ => "静态模糊"
+    };
+
+    private void AddStyleItem(MenuItem parent, TrayMenuState state, string text, CardStyle style)
+    {
+        var item = new MenuItem { Header = text, IsCheckable = true, IsChecked = state.Style == style };
+        item.Click += (_, _) => InvokeMenuCommand($"形式 {text}", () => CardStyleRequested?.Invoke(style));
+        parent.Items.Add(item);
+    }
+
+    /// <summary>
+    /// v1.18.0：纯色形态的底色不透明度（0–100%）。
+    /// 只作用在底色上——文字、图标、描边始终不透明，拖到 0 也不会看不清内容。
+    /// </summary>
+    private MenuItem BuildCardOpacityMenu(TrayMenuState state)
+    {
+        int percent = (int)Math.Round(AppearanceLimits.ClampCardOpacity(state.CardOpacity) * 100);
+        var item = BuildSliderMenu(
+            UiText.CardOpacity,
+            $"{UiText.CardOpacity}：{percent}%",
+            0,
+            100,
+            percent,
+            state.Style == CardStyle.Solid
+                ? "只影响底色，文字与图标始终不透明"
+                : "仅纯色形态生效；当前是模糊形态",
+            value => CardOpacityRequested?.Invoke(value / 100.0),
+            step: 1,
+            format: v => $"{v:0}%");
+        // 模糊形态下这条滑块没有作用对象，置灰但仍显示，避免用户以为功能丢了。
+        item.IsEnabled = state.Style == CardStyle.Solid;
+        return item;
+    }
 
     private void AddThemeItem(MenuItem parent, TrayMenuState state, string text, CardTheme theme)
     {

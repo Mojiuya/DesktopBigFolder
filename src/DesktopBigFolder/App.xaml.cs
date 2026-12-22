@@ -48,6 +48,15 @@ public partial class App : Application
     private DispatcherTimer? _panelRecycleTimer;
 
     /// <summary>
+    /// v1.18.0：实时动态背景模糊的抓帧服务。惰性创建——绝大多数时间用户用的是
+    /// 纯色或静态模糊，没有必要为它常驻一个后台线程。
+    /// </summary>
+    private LiveBlurService? _liveBlur;
+
+    /// <summary>v1.18.0：待处理的抓取目标刷新（同一帧内多次卡片位移只重建一次）。</summary>
+    private bool _liveTargetsPending;
+
+    /// <summary>
     /// v1.17.0：模糊滑块拖动时的去抖。整屏模糊是一条“解码/合成 → 高斯 → 上屏”的重链路，
     /// 每滑过一个整数档位都重算会让滑块发滞；这里只在停手 90ms 后重建一次。
     /// </summary>
@@ -443,6 +452,9 @@ public partial class App : Application
         _theme.SetCornerRadiusScale(_config.CornerRadiusScale);
         // v1.17.0：模糊数值同时管卡片玻璃与展开背景，同样随调色板下发。
         _theme.SetBlurRadius(_config.PanelBlurRadius);
+        // v1.18.0：表面形式与纯色透明度也要在第一帧之前定好，否则会先按默认渲染再跳变。
+        _theme.SetCardStyle(_config.CardStyle);
+        _theme.SetCardOpacity(_config.CardOpacity);
         // v1.17.0：动效开关是进程级标志，必须在第一帧之前写入。
         MotionProfile.SetEnabled(!_config.DisableAnimations);
         _theme.Apply();
@@ -495,6 +507,12 @@ public partial class App : Application
         _wallpaper.Changed += OnWallpaperChanged;
         _wallpaper.Start();
 
+        // v1.19.0：恢复上次算好的壁纸放置偏移。卡片玻璃瓦片和展开背景共用这一份，
+        // 启动时直接读配置，就不会出现“先按数学位置显示、校准完再跳一下”的观感。
+        WallpaperPlacement.Restore(_config.WallpaperOffsetX, _config.WallpaperOffsetY,
+            _config.WallpaperOffsetStamp, DisplayGeometry.Primary.BoundsDip);
+        WallpaperPlacement.Changed += OnWallpaperPlacementChanged;
+
         _tray = new TrayIconService(_executablePath, _theme)
         {
             StateProvider = BuildTrayState
@@ -507,6 +525,8 @@ public partial class App : Application
         _tray.NameFontSizeRequested += SetAllNameSize;
         _tray.NameFontFamilyRequested += SetAllNameFont;
         _tray.CardThemeRequested += SetCardTheme;
+        _tray.CardStyleRequested += SetCardStyle;
+        _tray.CardOpacityRequested += SetCardOpacity;
         _tray.IconMaskRequested += SetIconMask;
         _tray.NameBackgroundOpacityRequested += SetNameBackgroundOpacity;
         _tray.PanelBlurRadiusRequested += SetPanelBlurRadius;
@@ -542,6 +562,13 @@ public partial class App : Application
             .ToList();
 
         CreateAllWindows();
+
+        // v1.19.0：启动后（等桌面稳定一点）确认一次壁纸放置偏移。
+        // 配置里已有同指纹的偏移时这一步几乎零成本，只是 stamp 比对。
+        SchedulePlacementCalibration();
+
+        // v1.18.0：如果上次退出时就是实时模糊形态，窗口建好后立刻把管线拉起来。
+        if (_config.CardStyle == CardStyle.LiveBlur) SyncLiveBlur();
 
         _saveTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
         {
@@ -585,6 +612,8 @@ public partial class App : Application
         ScheduleMemoryTrim(TimeSpan.FromSeconds(3));
         // v1.16.0：再往后一点预热展开背景，让「启动后第一次展开」也不必现算。
         ScheduleBackdropPrewarm();
+        // v1.20.0：壁纸软件换图不改注册表，只能靠像素指纹发现变化。
+        ScheduleSurfaceWatch();
     }
 
     private DispatcherTimer? _prewarmTimer;
@@ -633,6 +662,134 @@ public partial class App : Application
         _prewarmTimer.Start();
     }
 
+    // ---------------------------------------------------------------------
+    // v1.20.0：壁纸层像素指纹轮询
+    // ---------------------------------------------------------------------
+
+    private DispatcherTimer? _surfaceTimer;
+    private string _surfaceFingerprint = string.Empty;
+
+    /// <summary>
+    /// v1.20.0：每 2 秒比对一次壁纸层像素指纹，变了就重建玻璃瓦片与展开背景。
+    ///
+    /// 为什么不用 <see cref="WallpaperWatcher"/>：用户的壁纸软件换图时**并不改注册表**
+    /// （本机实测注册表停在凌晨 4:19 那张，屏幕早已换成另一张），
+    /// 因此文件变化事件不能作为刷新依据。这里只抓 64×64 一块，约 0.3ms，常驻开销可忽略。
+    /// </summary>
+    private void ScheduleSurfaceWatch()
+    {
+        _surfaceFingerprint = WallpaperSurface.Fingerprint();
+        _surfaceTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher)
+        {
+            Interval = TimeSpan.FromSeconds(2)
+        };
+        _surfaceTimer.Tick += OnSurfaceTick;
+        _surfaceTimer.Start();
+    }
+
+    private void OnSurfaceTick(object? sender, EventArgs e)
+    {
+        // 只有静态模糊形态依赖这份像素；纯色与实时模糊都不需要。
+        if (_config.CardStyle != CardStyle.StaticBlur) return;
+
+        try
+        {
+            string fingerprint = WallpaperSurface.Fingerprint();
+            if (fingerprint == _surfaceFingerprint) return;
+
+            // 锁屏 / 远程桌面 / DWM 拒绝时会抓不到：保持旧值，等它自行恢复。
+            if (fingerprint == "unavailable") return;
+
+            _surfaceFingerprint = fingerprint;
+            GlassBackdropService.Invalidate();
+            // v1.20.1：**不再**让展开背景跟着像素指纹失效。
+            // 展开背景已回退为「解码壁纸文件」（A 方案），像素变了但壁纸文件没变时重解码
+            // 只会白白丢掉已算好的整屏模糊图（展开要多等几百毫秒），画面还更不稳定。
+            // 壁纸真的换了仍由 WallpaperWatcher → OnWallpaperChanged 走 InvalidateWallpaper。
+            foreach (var window in _windows)
+            {
+                if (window.IsHandleAlive) window.Card.RefreshGlassBackdrop();
+            }
+            LogService.Info("壁纸层像素已变化，玻璃底面已刷新。");
+        }
+        catch (Exception ex)
+        {
+            LogService.Warn($"壁纸层指纹轮询失败：{ex.GetType().Name}");
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // v1.19.0：壁纸放置校准（卡片玻璃瓦片与展开背景共用同一份偏移）
+    // ---------------------------------------------------------------------
+
+    private DispatcherTimer? _placementTimer;
+    private int _placementAttempts;
+
+    /// <summary>
+    /// 延迟做一次壁纸放置校准。启动、换壁纸、显示设置变化后各调用一次。
+    ///
+    /// 放在延迟回调里而不是启动路径上：校准要抓一次 Progman 全屏（约 100–300ms），
+    /// 挡在启动首帧前面会让人觉得程序“卡了一下”。延迟期间卡片先用配置里的偏移，
+    /// 有缓存时这里几乎不产生开销。
+    /// </summary>
+    private void SchedulePlacementCalibration(double delaySeconds = 1.5, bool resetAttempts = false)
+    {
+        if (resetAttempts) _placementAttempts = 0;
+        _placementTimer ??= new DispatcherTimer(DispatcherPriority.Background, Dispatcher);
+        _placementTimer.Stop();
+        _placementTimer.Interval = TimeSpan.FromSeconds(delaySeconds);
+        _placementTimer.Tick -= OnPlacementTimerTick;
+        _placementTimer.Tick += OnPlacementTimerTick;
+        _placementTimer.Start();
+    }
+
+    private void OnPlacementTimerTick(object? sender, EventArgs e)
+    {
+        _placementTimer?.Stop();
+        try
+        {
+            var display = DisplayGeometry.Primary;
+            // 卡片矩形要排除：卡片自身的纯色/模糊表面也是平滑区，会把配准带偏。
+            var cards = _windows
+                .Where(w => w.IsHandleAlive)
+                .Select(w => w.GetCardBounds())
+                .Where(r => !r.IsEmpty)
+                .ToList();
+            _placementAttempts++;
+            bool calibrated = WallpaperPlacement.Ensure(display, cards);
+
+            // 校准失败通常是因为桌面被窗口占满。等用户关掉窗口后要能自愈，
+            // 但也必须有限度：偏移真为 0 的机器永远返回 false，无限重试等于持续抓屏。
+            if (!calibrated && _placementAttempts < 6 &&
+                !WallpaperPlacement.HasOffsetFor(display.BoundsDip))
+            {
+                SchedulePlacementCalibration(30);
+            }
+        }
+        catch (Exception ex)
+        {
+            LogService.Warn($"壁纸放置校准调度失败：{ex.GetType().Name}");
+        }
+    }
+
+    /// <summary>
+    /// 校准结果落地：写进配置、丢掉两边基于旧偏移的缓存、刷新所有卡片。
+    /// </summary>
+    private void OnWallpaperPlacementChanged()
+    {
+        _config.WallpaperOffsetX = WallpaperPlacement.OffsetX;
+        _config.WallpaperOffsetY = WallpaperPlacement.OffsetY;
+        _config.WallpaperOffsetStamp = WallpaperPlacement.Stamp;
+        ScheduleSave();
+
+        BackdropService.InvalidatePlacement();
+        GlassBackdropService.Invalidate();
+        foreach (var window in _windows) window.Card.RefreshGlassBackdrop();
+        if (_panel is { IsVisible: true }) _panel.RefreshBackdropFromWallpaper();
+
+        LogService.Info($"壁纸放置偏移已应用：({_config.WallpaperOffsetX:0.#}, {_config.WallpaperOffsetY:0.#}) DIP");
+    }
+
     /// <summary>
     /// v1.13.0：这次启动算不算“用户手动启动”。
     ///
@@ -678,6 +835,8 @@ public partial class App : Application
             StartWithWindows = _startup?.IsEnabled ?? false,
             IsDark = _theme?.IsDark ?? false,
             Theme = _config.CardTheme,
+            Style = _config.CardStyle,
+            CardOpacity = _config.CardOpacity,
             IconMask = _config.IconMask,
             PanelBlurRadius = _config.PanelBlurRadius,
             DisableAnimations = _config.DisableAnimations,
@@ -731,6 +890,10 @@ public partial class App : Application
             window.Card.OrderChanged += _ => ScheduleSave();
             // 功能 9：点击任意卡片也应收起托盘右键菜单（原实现只认“点击桌面”）。
             window.Card.PreviewMouseDown += (_, _) => _tray?.CloseMenu();
+            // v1.18.0：卡片位置/尺寸变了，实时模糊的抓取矩形要跟着改，否则会糊到隔壁。
+            window.BoundsApplied += OnCardBoundsApplied;
+            // v1.18.0：启动时就已经是实时模糊形态的话，新卡片要立刻从抓屏里排除。
+            if (_config.CardStyle == CardStyle.LiveBlur) window.SetCaptureExcluded(true);
             window.ItemActivated += (_, f, item) => ActivateItem(f, item);
             window.ItemContextMenuRequested += (_, f, item, _) => ShowItemMenu(f, item, default);
             window.ExpandRequested += (_, f) => OpenPanel(f);
@@ -921,6 +1084,9 @@ public partial class App : Application
                     ScheduleSave();
                 }
                 _snapGuides?.HideGuides();
+                // 分辨率/缩放变了，壁纸的实际放置与瓦片尺寸都会变，缓存必须失效。
+                GlassBackdropService.Invalidate();
+                SchedulePlacementCalibration(0.8, resetAttempts: true);
                 LogService.Info("显示设置变化：已重新钳制卡片位置。");
             }), DispatcherPriority.Background);
         }
@@ -1705,6 +1871,8 @@ public partial class App : Application
         {
             _windows.Remove(window);
             window.Dispose();
+            // v1.18.0：删掉的卡片不再需要抓取，立刻重推目标表回收它的 GDI 表面。
+            UpdateLiveBlurTargets();
         }
         _config.Folders.Remove(folder);
         if (_panel?.OperatingFolder == folder) _panel.HidePanel();
@@ -1819,12 +1987,150 @@ public partial class App : Application
     }
 
     /// <summary>
+    /// v1.18.0：切换表面形式（纯色 / 静态模糊 / 实时模糊）。
+    ///
+    /// 三种形式是**互斥**的：静态模糊与实时模糊不会同时生效。切换时除了重建调色板，
+    /// 还要同步两件与画面无关但必须跟着变的事：
+    ///  ① 实时模糊的后台抓帧线程（只有实时形态才跑）；
+    ///  ② 卡片窗口的「抓屏排除」（只有实时形态才需要，见 NativeMethods 里的说明）。
+    /// </summary>
+    private void SetCardStyle(CardStyle style)
+    {
+        if (_config.CardStyle == style) return;
+        _config.CardStyle = style;
+        // 先让主题重建调色板（纯色形态会清空玻璃画刷），再逐张下发。
+        _theme?.SetCardStyle(style);
+        var palette = _theme?.Palette;
+        foreach (var window in _windows)
+        {
+            if (palette is not null) window.SetTheme(palette);
+            else window.RefreshTheme();
+            // 形式变化会改变卡片是否需要模糊底，重新定位一次最省心（顺带刷新玻璃底面）。
+            window.ApplyBounds();
+        }
+
+        SyncLiveBlur();
+        ScheduleSave();
+        LogService.Info($"大文件夹形式切换为：{style}");
+    }
+
+    /// <summary>
+    /// v1.18.0：纯色形态的底色不透明度（0–1）。
+    ///
+    /// 走「轻量通道」而不是整套 ApplyTheme：拖动滑块时若每格都重建图标网格，
+    /// 九张卡片会明显发滞。这里只换底色画刷——透明度不影响文字、图标与悬停色，
+    /// 因此不必重建，也不需要向其它窗口广播 PaletteChanged。
+    /// </summary>
+    private void SetCardOpacity(double opacity)
+    {
+        double clamped = AppearanceLimits.ClampCardOpacity(opacity);
+        if (Math.Abs(_config.CardOpacity - clamped) < 1e-4) return;
+        _config.CardOpacity = clamped;
+        _theme?.SetCardOpacity(clamped);
+        var palette = _theme?.Palette;
+        if (palette is not null)
+        {
+            foreach (var window in _windows) window.SetCardBackground(palette.Background);
+        }
+        ScheduleSave();
+    }
+
+    /// <summary>
+    /// v1.18.0：让实时模糊管线与当前形态保持一致。
+    ///
+    /// 只在实时形态下启动后台线程并给卡片设置抓屏排除；切走时立刻停线程、
+    /// 撤掉排除（否则卡片会从用户的截图/录屏里消失），并让卡片退回静态壁纸底。
+    /// </summary>
+    private void SyncLiveBlur()
+    {
+        bool live = _config.CardStyle == CardStyle.LiveBlur;
+
+        foreach (var window in _windows) window.SetCaptureExcluded(live);
+
+        if (live)
+        {
+            _liveBlur ??= CreateLiveBlurService();
+            _liveBlur.SetFps(_config.LiveBlurFps);
+            _liveBlur.Start();
+            UpdateLiveBlurTargets();
+            return;
+        }
+
+        _liveBlur?.Stop();
+        // 停线程后把卡片上残留的最后一帧丢掉，让它们回到静态壁纸瓦片，
+        // 否则切回纯色/静态后画面里还留着一张“实时截图”。
+        foreach (var window in _windows) window.SetLiveBlurFrame(null);
+    }
+
+    private LiveBlurService CreateLiveBlurService()
+    {
+        var service = new LiveBlurService();
+        service.FrameReady += OnLiveFrameReady;
+        return service;
+    }
+
+    /// <summary>v1.18.0：后台线程算好一帧（已在 UI 线程回调），交给对应卡片。</summary>
+    private void OnLiveFrameReady(string key, System.Windows.Media.Imaging.BitmapSource? frame)
+    {
+        foreach (var window in _windows)
+        {
+            if (!string.Equals(window.Folder.Id, key, StringComparison.Ordinal)) continue;
+            window.SetLiveBlurFrame(frame);
+            return;
+        }
+    }
+
+    /// <summary>
+    /// v1.18.0：把「当前所有卡片在屏幕上的物理矩形」推给抓帧服务。
+    /// 卡片移动/缩放后必须重推，否则会糊到卡片旁边去。
+    /// </summary>
+    private void UpdateLiveBlurTargets()
+    {
+        if (_liveBlur is null || _config.CardStyle != CardStyle.LiveBlur) return;
+
+        var targets = new List<LiveBlurService.Target>(_windows.Count);
+        foreach (var window in _windows)
+        {
+            if (!window.IsShown) continue;
+            var rect = window.GetCardBounds();
+            if (rect.Width < 8 || rect.Height < 8) continue;
+
+            double scale = window.DpiScale;
+            if (!double.IsFinite(scale) || scale <= 0) scale = 1;
+
+            // 实时形态下模糊半径只当强度用，不承担“关闭模糊”的语义：
+            // 半径为 0 时若真的不糊，卡片就会变成一块透明玻璃，实时形态失去意义。
+            int blurPx = (int)Math.Round(Math.Max(6, _config.PanelBlurRadius) * scale);
+            targets.Add(new LiveBlurService.Target(
+                window.Folder.Id,
+                (int)Math.Round(rect.X * scale),
+                (int)Math.Round(rect.Y * scale),
+                (int)Math.Round(rect.Width * scale),
+                (int)Math.Round(rect.Height * scale),
+                blurPx));
+        }
+        _liveBlur.SetTargets(targets);
+    }
+
+    /// <summary>v1.18.0：卡片位置变化后合并到下一个渲染帧，避免拖动时反复重建目标表。</summary>
+    private void OnCardBoundsApplied()
+    {
+        if (_config.CardStyle != CardStyle.LiveBlur) return;
+        if (_liveTargetsPending) return;
+        _liveTargetsPending = true;
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            _liveTargetsPending = false;
+            UpdateLiveBlurTargets();
+        }), DispatcherPriority.Render);
+    }
+
+    /// <summary>
     /// v1.14.1：系统明暗 / 系统主题色在运行中变化后，把重建好的调色板下发到每张卡片。
     /// 卡片跑在独立 HwndSource 里，收不到 Application.Resources 的变更广播，
     /// 只更新资源会让“跟随系统”看起来毫无反应。
     /// </summary>
-    private void PushPaletteToWindows()
-    {
+    private void PushPaletteToWindows()    {
         var palette = _theme?.Palette;
         if (palette is null) return;
         foreach (var window in _windows) window.SetTheme(palette);
@@ -1858,6 +2164,9 @@ public partial class App : Application
         // v1.14.0：卡片的玻璃底取自壁纸模糊瓦片，壁纸换了要把瓦片也丢掉；
         // 下面的逐卡片 SetTheme → RefreshGlassBackdrop 会重新取到新瓦片。
         GlassBackdropService.Invalidate();
+        // v1.19.0：新壁纸的宽高比可能不同，放置偏移要重新配准；先按旧偏移显示，
+        // 校准完成后由 OnWallpaperPlacementChanged 把卡片刷新到正确位置。
+        SchedulePlacementCalibration(1.0, resetAttempts: true);
         _theme?.RefreshWallpaperColor();
 
         // v1.13.6：壁纸取色不更新的根因就在这里——RefreshWallpaperColor 只重算了调色板
@@ -2001,6 +2310,8 @@ public partial class App : Application
         // 停手后同步一次调色板：Palette.BackdropBlur 与新卡片都以这里为准。
         _theme?.SetBlurRadius(_config.PanelBlurRadius);
         _panel?.ApplyBlurSettings(_config.PanelBlurRadius);
+        // v1.18.0：实时形态的模糊强度也来自这个值，抓取矩形要一起刷新。
+        UpdateLiveBlurTargets();
     }
 
     /// <summary>v1.17.0：关闭/恢复所有动效。只改进程标志，之后新开的动画才按新值走。</summary>
@@ -2145,6 +2456,8 @@ public partial class App : Application
             // v1.13.0：启动提示可能还挂在托盘上方，先收掉再退出，免得留下一个孤儿窗口。
             LaunchToastWindow.CloseCurrent();
             _saveTimer?.Stop();
+            // v1.18.0：先停实时抓帧线程，再拆窗口——否则后台线程可能还在往已销毁的卡片投帧。
+            try { _liveBlur?.Stop(); } catch { }
             // 功能 1/4：退出前必须恢复所有桌面可见性，否则文件会在桌面“消失”。
             // 保管库条目全部移回桌面（程序不在时用户仍要看到自己的图标），
             // keepStorage=true 只保留“应收纳”标记，下次启动由 Reconcile 重新收纳；
@@ -2166,8 +2479,13 @@ public partial class App : Application
             _tray?.Dispose();
             _tray = null;
             // v1.10.0：先停取帧，再销毁卡片窗口——否则定时器可能对着已释放的窗口刷新背景。
+            _surfaceTimer?.Stop();
+            _surfaceTimer = null;
             _wallpaper?.Dispose();
             _wallpaper = null;
+            // v1.18.0：后置一次 Dispose，保证线程与 GDI 表面都已释放（Stop 是幂等的）。
+            _liveBlur?.Dispose();
+            _liveBlur = null;
             _ipc?.Dispose();
             _ipc = null;
             _panel?.CloseForExit();

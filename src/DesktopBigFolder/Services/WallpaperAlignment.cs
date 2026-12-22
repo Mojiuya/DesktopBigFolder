@@ -33,10 +33,16 @@ internal static class WallpaperAlignment
     private const int MinBlockPoints = 10;
 
     /// <summary>
-    /// 可接受的最佳匹配质量（三通道差之和的平均）。正确对齐通常在 3–10；
-    /// 超过这个值说明该块被窗口等内容遮挡，配准结果不可信，应丢弃。
+    /// 可接受的最佳匹配质量（三通道差的中位数）。正确对齐通常在 3–10；
+    /// v1.19.0 改用中位数后阈值收紧到 14：超过它多半是“平滑区域凑出来的假最小值”。
     /// </summary>
-    private const int MaxAcceptableScore = 45;
+    private const int MaxAcceptableScore = 14;
+
+    /// <summary>
+    /// v1.19.0：至少要有这么多块给出同一个偏移才采信。
+    /// 单块命中极可能是平滑区域在错误偏移上的偶然匹配。
+    /// </summary>
+    private const int MinVotes = 2;
 
     /// <summary>
     /// 估计 actual 相对 predicted 的偏移（单位：predicted 的像素，即 work 像素）。
@@ -94,6 +100,14 @@ internal static class WallpaperAlignment
                 (pair.Value.Count == winner.Value.Count && pair.Value.Score < winner.Value.Score))
                 winner = pair;
         }
+
+        // v1.19.0：至少两块独立命中才采信。
+        // 单块就能给出“最优解”的情况，多半是平滑区域（雪地、纯色背景）在错误偏移上
+        // 也能匹配——实测这样会算出偏 40px 的结果，比不校准更糟。
+        if (winner.Value.Count < MinVotes) return (0, 0);
+
+        // 并且匹配质量要足够好：中位数差值 ≤ 该阈值才算“真的对上了”。
+        if (winner.Value.Score > MaxAcceptableScore) return (0, 0);
 
         return winner.Key;
     }
@@ -176,14 +190,21 @@ internal static class WallpaperAlignment
         return (bestDx, bestDy, bestScore, zero);
     }
 
-    /// <summary>按给定偏移计算预测帧与实际桌面的平均通道差；越界点丢弃。</summary>
+    /// <summary>
+    /// 按给定偏移计算预测帧与实际桌面的通道差，取**中位数**。
+    ///
+    /// v1.19.0：原来是平均值。平均值的问题是只要块里有一部分被窗口/卡片盖住，
+    /// 那一小片的高误差就会把整块的得分拉爆，导致“桌面开着窗口就校准失败”。
+    /// 改成中位数后，块里只要超过一半的采样点落在真壁纸上，结果就仍然可信——
+    /// 这正是用户常见的使用状态（背景大窗口 + 右侧卡片）。
+    /// </summary>
     private static long Score(
         byte[] predicted, int pw,
         byte[] actual, int aw, int ah,
         List<(int X, int Y)> points, int dx, int dy,
         double sx, double sy)
     {
-        long sum = 0;
+        Span<int> diffs = stackalloc int[Math.Max(1, points.Count)];
         int used = 0;
         foreach (var (x, y) in points)
         {
@@ -193,13 +214,15 @@ internal static class WallpaperAlignment
 
             int pi = (y * pw + x) * 4;
             int ai = (ay * aw + ax) * 4;
-            sum += Math.Abs(predicted[pi] - actual[ai])
-                 + Math.Abs(predicted[pi + 1] - actual[ai + 1])
-                 + Math.Abs(predicted[pi + 2] - actual[ai + 2]);
-            used++;
+            diffs[used++] = Math.Abs(predicted[pi] - actual[ai])
+                          + Math.Abs(predicted[pi + 1] - actual[ai + 1])
+                          + Math.Abs(predicted[pi + 2] - actual[ai + 2]);
         }
         if (used < points.Count / 2) return long.MaxValue;
-        return sum / used;
+
+        var sample = diffs[..used];
+        sample.Sort();
+        return sample[used / 2];
     }
 
     /// <summary>把 work 像素偏移换算成 DIP 偏移（供 <c>BuildFrame</c> 直接使用）。</summary>

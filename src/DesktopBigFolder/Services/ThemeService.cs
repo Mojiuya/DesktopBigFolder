@@ -35,6 +35,8 @@ namespace DesktopBigFolder.Services;
 /// <param name="GlassRim">内侧高光边（上亮下暗的纵向渐变）。</param>
 /// <param name="GlassOutline">外侧极淡暗线。</param>
 /// <param name="GlassHover">悬停/按下时叠加的薄光。</param>
+/// <param name="Style">v1.18.0：表面形式（纯色 / 静态模糊 / 实时模糊）。</param>
+/// <param name="Opacity">v1.18.0：纯色形态的底色不透明度（0–1）；模糊形态恒为 1。</param>
 public sealed record CardPalette(
     Brush Background,
     Brush Border,
@@ -49,7 +51,9 @@ public sealed record CardPalette(
     Brush? GlassRim = null,
     Brush? GlassOutline = null,
     Brush? GlassHover = null,
-    double BackdropBlur = AppearanceLimits.DefaultPanelBlurRadius);
+    double BackdropBlur = AppearanceLimits.DefaultPanelBlurRadius,
+    CardStyle Style = CardStyle.StaticBlur,
+    double Opacity = AppearanceLimits.DefaultCardOpacity);
 
 /// <summary>
 /// 读取 Windows 明暗主题与系统强调色，并写入 WPF 动态资源。
@@ -95,6 +99,15 @@ internal sealed class ThemeService : IDisposable
     /// 与展开背景共用同一个配置项，通过 <see cref="CardPalette.BackdropBlur"/> 下发。
     /// </summary>
     public double BlurRadius { get; private set; } = AppearanceLimits.DefaultPanelBlurRadius;
+
+    /// <summary>
+    /// v1.18.0：当前表面形式（纯色 / 静态模糊 / 实时模糊）。
+    /// 决定 <see cref="ApplyCardResources"/> 是否生成玻璃画刷，以及卡片是否铺模糊底。
+    /// </summary>
+    public CardStyle CardStyle { get; private set; } = CardStyle.StaticBlur;
+
+    /// <summary>v1.18.0：纯色形态的底色不透明度（0–1）。模糊形态下不参与计算。</summary>
+    public double CardOpacity { get; private set; } = AppearanceLimits.DefaultCardOpacity;
 
     /// <summary>解析后的“卡片是否深色”：浅色/深色直接给出，跟随系统读注册表，壁纸取色看亮度。</summary>
     public bool CardIsDark { get; private set; }
@@ -148,6 +161,33 @@ internal sealed class ThemeService : IDisposable
         if (Math.Abs(CornerRadiusScale - clamped) < 1e-6) return;
         CornerRadiusScale = clamped;
         ApplyCardResources();
+    }
+
+    /// <summary>
+    /// v1.18.0：切换表面形式（纯色 / 静态模糊 / 实时模糊）。
+    ///
+    /// 纯色形态会把玻璃画刷置空，卡片据此折叠玻璃层、改用不透明底色；
+    /// 两种模糊形态仍走玻璃层，只是底面来源不同（壁纸瓦片 / 实时抓帧），
+    /// 那个差别由卡片与 App 的抓帧管线处理，调色板本身一致。
+    /// </summary>
+    public void SetCardStyle(CardStyle style)
+    {
+        if (_disposed) return;
+        if (CardStyle == style) return;
+        CardStyle = style;
+        ApplyCardResources();
+    }
+
+    /// <summary>v1.18.0：设置纯色形态的底色不透明度（0–1），变化时只重建调色板。</summary>
+    public void SetCardOpacity(double opacity)
+    {
+        if (_disposed) return;
+        var clamped = AppearanceLimits.ClampCardOpacity(opacity);
+        if (Math.Abs(CardOpacity - clamped) < 1e-4) return;
+        CardOpacity = clamped;
+        // 不广播 PaletteChanged：透明度只改底色画刷，App 会用轻量通道逐窗下发，
+        // 避免每滑一格就让九张卡片重建一次图标网格。
+        ApplyCardResources(notify: false);
     }
 
     /// <summary>
@@ -244,7 +284,7 @@ internal sealed class ThemeService : IDisposable
     /// 取平均色并按亮度选浅底或深底，再把底色染向该色相。
     /// 取不到壁纸（纯色桌面、权限受限）时自动退回“跟随系统”，不会留下半成品状态。
     /// </summary>
-    private void ApplyCardResources()
+    private void ApplyCardResources(bool notify = true)
     {
         var resources = Application.Current?.Resources;
         if (resources is null) return;
@@ -280,8 +320,10 @@ internal sealed class ThemeService : IDisposable
 
         // 基础配方（不取壁纸色时的“纯净”版本）。
         // 浅色：白到淡蓝灰的轻微渐变；深色：中性深灰，避免发蓝。
-        Color cardTop = dark ? Color.FromArgb(0xE4, 0x2E, 0x31, 0x38) : Color.FromArgb(0xE8, 0xFF, 0xFF, 0xFF);
-        Color cardBottom = dark ? Color.FromArgb(0xD4, 0x18, 0x1A, 0x1F) : Color.FromArgb(0xDC, 0xF1, 0xF4, 0xF9);
+        // v1.18.0：先算出**不透明**的上下两色，最后统一按形态/透明度加 alpha——
+        // 旧实现把 alpha 写死在颜色里（0xE8/0xDC），做不出“透明度百分比可调”。
+        Color cardTopColor = dark ? Color.FromRgb(0x2E, 0x31, 0x38) : Color.FromRgb(0xFF, 0xFF, 0xFF);
+        Color cardBottomColor = dark ? Color.FromRgb(0x18, 0x1A, 0x1F) : Color.FromRgb(0xF1, 0xF4, 0xF9);
         if (tint is { } wallpaper)
         {
             // 壁纸取色：把平均色混向白/黑，保留色相但压住饱和度，
@@ -293,9 +335,23 @@ internal sealed class ThemeService : IDisposable
                 // 让它只作为“冷/暖倾向”透出来，不至于把白卡染成蓝卡。
                 baseColor = Blend(baseColor, dark ? Colors.Black : Colors.White, 0.34);
             }
-            cardTop = WithAlpha(baseColor, 0xE2);
-            cardBottom = WithAlpha(Blend(baseColor, dark ? Colors.Black : Colors.White, 0.12), 0xD2);
+            cardTopColor = baseColor;
+            cardBottomColor = Blend(baseColor, dark ? Colors.Black : Colors.White, 0.12);
         }
+
+        // v1.18.0：透明度只在纯色形态下生效。
+        // 两种模糊形态的底色被玻璃层完全遮住（CardBorder.Background = Transparent），
+        // 这里若也跟着缩放 alpha，一旦玻璃降级就会露出半透明的底色，观感不一致；
+        // 因此模糊形态保持与 v1.17.0 相同的固定 alpha（0xE8/0xDC）。
+        bool solid = CardStyle == CardStyle.Solid;
+        byte topAlpha = solid
+            ? (byte)Math.Round(255 * CardOpacity)
+            : (byte)0xE8;
+        byte bottomAlpha = solid
+            ? (byte)Math.Round(0xED * CardOpacity)
+            : (byte)0xDC;
+        Color cardTop = WithAlpha(cardTopColor, topAlpha);
+        Color cardBottom = WithAlpha(cardBottomColor, bottomAlpha);
 
         Color cardText = dark ? Color.FromRgb(0xF4, 0xF6, 0xFA) : Color.FromRgb(0x20, 0x23, 0x28);
         Color cardSecondary = dark ? Color.FromRgb(0xB7, 0xBD, 0xC8) : Color.FromRgb(0x5A, 0x60, 0x6A);
@@ -321,7 +377,12 @@ internal sealed class ThemeService : IDisposable
         //   深色 tint(28,28,34,132) / rim 白 60→14 / outline 黑 70；
         //   浅色 tint(238,240,245,180) / rim 白 200→60 / outline 黑 40；
         //   自动壁纸取色时 tint 用壁纸平均色（保留色相），让玻璃与桌面同调。
-        var glass = BuildGlass(tint, dark, accentTint);
+        // v1.18.0：纯色形态**不生成**玻璃画刷（GlassTint=null）。卡片看到 null 就会
+        // 折叠玻璃层、改用上面的不透明底色——这是“纯色卡片”的实现方式，
+        // 也顺带复用了原本的“玻璃降级”路径，不需要在卡片里新写一套分支。
+        var glass = solid
+            ? default((Brush Tint, Brush Sheen, Brush Rim, Brush Outline, Brush Hover))
+            : BuildGlass(tint, dark, accentTint);
         Palette = new CardPalette(
             (Brush)resources["CardBackgroundBrush"],
             (Brush)resources["CardBorderBrush"],
@@ -336,11 +397,12 @@ internal sealed class ThemeService : IDisposable
             glass.Rim,
             glass.Outline,
             glass.Hover,
-            BlurRadius);
+            BlurRadius,
+            CardStyle,
+            solid ? CardOpacity : 1.0);
 
-        PaletteChanged?.Invoke();
+        if (notify) PaletteChanged?.Invoke();
     }
-
     /// <summary>
     /// 生成液态玻璃的四层画刷（v1.14.0）。
     /// 数值取自 wisland 的深/浅色色板，并按“卡片背后一定有壁纸模糊”做了微调：

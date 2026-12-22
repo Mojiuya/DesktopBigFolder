@@ -37,6 +37,9 @@ internal sealed class BigFolderWindow : IDisposable
     private bool _visible = true;
     private bool _disposed;
 
+    /// <summary>v1.18.0：抓屏排除状态。阴影窗口可能后建，建好时要补上同样的设置。</summary>
+    private bool _captureExcluded;
+
     /// <summary>下一次 ApplyBounds 是否要打一条定位日志（创建后打一次，避免拖动时刷屏）。</summary>
     private bool _boundsLogPending = true;
 
@@ -126,6 +129,12 @@ internal sealed class BigFolderWindow : IDisposable
     public BigFolderCard Card => _card;
     public IntPtr Handle => _disposed ? IntPtr.Zero : _source.Handle;
 
+    /// <summary>v1.18.0：阴影窗口句柄；未创建阴影时为 <see cref="IntPtr.Zero"/>。</summary>
+    public IntPtr ShadowHandle => _shadow?.Handle ?? IntPtr.Zero;
+
+    /// <summary>v1.18.0：该卡片窗口当前的 DPI 缩放（DIP → 物理像素）。实时抓帧按它换算。</summary>
+    public double DpiScale => GetScale();
+
     /// <summary>
     /// 卡片可见区域在屏幕上的矩形（DIP，96 DPI 逻辑坐标），不含阴影外扩与窗口留白。
     /// 展开面板用它算「卡片远离屏幕中心的那一角」，作为缩放定点；
@@ -169,6 +178,31 @@ internal sealed class BigFolderWindow : IDisposable
     public void SetBackdropBlur(double blur) => _card.SetBackdropBlur(blur);
 
     /// <summary>
+    /// v1.18.0：把窗口从抓屏画面里排除（或恢复）。
+    ///
+    /// 卡片本体和它下面的阴影窗口都要排除：阴影是半透明黑，若留在抓屏画面里，
+    /// 会被当成“背后的画面”一起模糊，卡片四周就会透出一圈发暗的脏边。
+    /// 两个窗口分别调用，任一失败都不影响另一个。
+    /// </summary>
+    public bool SetCaptureExcluded(bool excluded)
+    {
+        if (_disposed || _source.IsDisposed) return false;
+        _captureExcluded = excluded;
+        bool ok = NativeMethods.TrySetCaptureExcluded(_source.Handle, excluded);
+        var shadow = _shadow;
+        if (shadow is not null) NativeMethods.TrySetCaptureExcluded(shadow.Handle, excluded);
+        return ok;
+    }
+
+    /// <summary>v1.18.0：把一帧实时模糊画面交给卡片（后台线程已 Freeze）。</summary>
+    public void SetLiveBlurFrame(System.Windows.Media.Imaging.BitmapSource? frame)
+        => _card.SetLiveBlurFrame(frame);
+
+    /// <summary>v1.18.0：透明度滑块专用——只换底色，不重建图标网格。</summary>
+    public void SetCardBackground(System.Windows.Media.Brush background)
+        => _card.SetCardBackground(background);
+
+    /// <summary>
     /// 功能 8：重命名/Delete 键都需要键盘焦点。卡片窗口平时置底，
     /// 这里只请求激活以便接收键盘输入，Z 序仍由 WM_WINDOWPOSCHANGING 压到最底层。
     /// </summary>
@@ -182,6 +216,9 @@ internal sealed class BigFolderWindow : IDisposable
         }
         catch { }
     }
+
+    /// <summary>v1.18.0：窗口位置/尺寸已更新。实时模糊据此刷新抓取矩形。</summary>
+    public event Action? BoundsApplied;
 
     public event Action<BigFolderWindow, BigFolderModel, IconReference>? ItemActivated;
     public event Action<BigFolderWindow, BigFolderModel, IconReference, Point>? ItemContextMenuRequested;
@@ -309,6 +346,9 @@ internal sealed class BigFolderWindow : IDisposable
         else if (_shadow is null)
         {
             _shadow = new CardShadowWindow();
+            // v1.18.0：阴影是在样式切换之后才建的（先关阴影、再开），
+            // 补上当前的抓屏排除状态，否则会有一圈发暗的脏边被糊进卡片。
+            if (_captureExcluded) NativeMethods.TrySetCaptureExcluded(_shadow.Handle, true);
             ApplyBounds();
         }
     }
@@ -412,6 +452,10 @@ internal sealed class BigFolderWindow : IDisposable
                 _shadow.SetVisible(_visible);
                 _shadow.PlaceBehind(_source.Handle);
             }
+
+            // v1.18.0：通知宿主刷新实时模糊的抓取矩形。放在最后，
+            // 保证这时窗口位置与卡片度量都已经是最终值。
+            BoundsApplied?.Invoke();
         }
         catch (Exception ex)
         {

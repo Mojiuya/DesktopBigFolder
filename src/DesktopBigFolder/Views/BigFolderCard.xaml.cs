@@ -56,6 +56,18 @@ public partial class BigFolderCard : UserControl
     /// </summary>
     private double _backdropBlur = AppearanceLimits.DefaultPanelBlurRadius;
 
+    /// <summary>
+    /// v1.18.0：当前表面形式。随调色板下发；决定玻璃底面的来源——
+    /// 静态模糊取壁纸瓦片，实时模糊取后台抓帧管线送来的画面。
+    /// </summary>
+    private CardStyle _style = CardStyle.StaticBlur;
+
+    /// <summary>
+    /// v1.18.0：最近一帧实时模糊画面。切换样式/重建网格后用它把玻璃底恢复回来，
+    /// 不必等下一帧到达（否则会闪一下空白）。
+    /// </summary>
+    private BitmapSource? _liveFrame;
+
     private CardMetrics _metrics = CardMetrics.Calculate(3, 3, new Rect(0, 0, 1920, 1080), true);
 
     private Border? _resizeGrip;
@@ -221,6 +233,7 @@ public partial class BigFolderCard : UserControl
         _palette = palette;
         _radiusScale = AppearanceLimits.ClampCornerScale(palette.CornerRadiusScale);
         _backdropBlur = palette.BackdropBlur;
+        _style = palette.Style;
         CardBorder.Background = palette.Background;
         CardStroke.BorderBrush = palette.Border;
 
@@ -279,6 +292,38 @@ public partial class BigFolderCard : UserControl
     }
 
     /// <summary>
+    /// v1.18.0：透明度滑块的轻量通道——只换底色画刷，不重建图标网格。
+    /// 只有纯色形态才需要它（模糊形态的底色被玻璃层完全遮住）。
+    /// </summary>
+    public void SetCardBackground(Brush background)
+    {
+        if (_style != CardStyle.Solid) return;
+        CardBorder.Background = background;
+    }
+
+    /// <summary>
+    /// v1.18.0：接收一帧实时模糊画面。
+    ///
+    /// 参数是后台线程算好并 <c>Freeze()</c> 过的位图，因此可以安全地在 UI 线程直接使用。
+    /// 只有当前是实时模糊形态时才铺到底层——用户切回纯色/静态后，
+    /// 迟到的帧不应该再改动画面（抓帧管线也会在切换时停掉）。
+    /// 传 null 表示这一帧抓取失败：退回静态壁纸瓦片，避免卡片出现纯色空洞。
+    /// </summary>
+    public void SetLiveBlurFrame(BitmapSource? frame)
+    {
+        _liveFrame = frame;
+        if (_style != CardStyle.LiveBlur) return;
+        if (Glass.Visibility != Visibility.Visible) return;
+        if (frame is null)
+        {
+            RefreshGlassBackdrop();
+            return;
+        }
+        Glass.Backdrop = frame;
+        Glass.BackdropSource = new Rect(0, 0, 1, 1);
+    }
+
+    /// <summary>
     /// 刷新玻璃的模糊底：取全屏共享的壁纸瓦片（约 1/8 缩略 + 两次模糊），
     /// 按卡片在屏幕上的位置裁出自己那一块。
     ///
@@ -289,6 +334,23 @@ public partial class BigFolderCard : UserControl
     public void RefreshGlassBackdrop()
     {
         if (_folder is null || Glass.Visibility != Visibility.Visible) return;
+
+        // v1.18.0：实时模糊形态的底面由抓帧管线逐帧送来（SetLiveBlurFrame），
+        // 这里不能再用静态壁纸瓦片覆盖它；已有帧就直接恢复，没有则先退回静态瓦片，
+        // 保证“刚切到实时模糊、第一帧还没到”的那一瞬间不是空白。
+        if (_style == CardStyle.LiveBlur)
+        {
+            if (_liveFrame is not null)
+            {
+                Glass.Backdrop = _liveFrame;
+                Glass.BackdropSource = new Rect(0, 0, 1, 1);
+                return;
+            }
+        }
+        else
+        {
+            _liveFrame = null;
+        }
 
         // v1.17.0：模糊数值 0 = 关闭模糊，卡片退成纯色调玻璃（不铺壁纸模糊底）。
         if (GlassBackdropService.Get(_backdropBlur) is not { } tile)

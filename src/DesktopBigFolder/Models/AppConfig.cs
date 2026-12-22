@@ -34,6 +34,37 @@ public enum CardTheme
 }
 
 /// <summary>
+/// v1.18.0：大文件夹的表面形式（与「配色主题」正交）。
+///
+/// 为什么把“形式”从 <see cref="CardTheme"/> 里拆出来：
+/// <see cref="CardTheme"/> 决定的是**颜色**（浅/深/跟随系统/壁纸取色），
+/// 而这里决定的是**表面材质**——纯色、静态壁纸模糊、实时动态模糊。
+/// 两者任意组合都成立（例如“深色 + 实时模糊”“浅色 + 纯色”），
+/// 混在一个枚举里会变成 4×3=12 个组合，菜单也放不下。
+/// </summary>
+public enum CardStyle
+{
+    /// <summary>
+    /// 纯色卡片：只铺一层带透明度的底色，不画任何模糊。
+    /// 透明度由 <see cref="AppConfig.CardOpacity"/> 控制，文字与图标始终不透明。
+    /// </summary>
+    Solid = 0,
+
+    /// <summary>
+    /// 静态背景模糊：把壁纸缩到 1/8 做两次高斯，卡片按自身位置取一块放大。
+    /// 成本固定为“一张小图”，与卡片数量无关；只有换壁纸时才重建。
+    /// </summary>
+    StaticBlur = 1,
+
+    /// <summary>
+    /// 实时动态背景模糊：后台线程持续抓取屏幕合成画面、模糊后逐卡刷新。
+    /// 默认关闭；开启后卡片背后的一切（含动态壁纸、视频）都会实时被模糊。
+    /// 与 <see cref="StaticBlur"/> 互斥——同一时刻只有一种生效。
+    /// </summary>
+    LiveBlur = 2
+}
+
+/// <summary>
 /// 单条大文件夹条目的收纳方式（v4 引入）。
 /// </summary>
 public enum ItemStorage
@@ -91,6 +122,34 @@ public static class AppearanceLimits
     /// <summary>圆角缩放系数上限：1 = 标准圆角。</summary>
     public const double MaxCornerRadiusScale = 1;
 
+    /// <summary>v1.18.0：纯色卡片底色的不透明度下限（0 = 完全透明，能看见背后的桌面）。</summary>
+    public const double MinCardOpacity = 0;
+
+    /// <summary>v1.18.0：纯色卡片底色的不透明度上限（1 = 完全不透明）。</summary>
+    public const double MaxCardOpacity = 1;
+
+    /// <summary>
+    /// v1.18.0：默认不透明度 0.92。
+    /// 与 v1.17.0 纯色底色的固定 alpha 0xE8（232/255≈0.91）基本一致，
+    /// 老用户升级后观感不会突然变化。
+    /// </summary>
+    public const double DefaultCardOpacity = 0.92;
+
+    /// <summary>v1.18.0：实时模糊的默认帧率上限。模糊后的画面看不出高帧率差异，24fps 足够且省电。</summary>
+    public const int DefaultLiveBlurFps = 24;
+
+    /// <summary>v1.18.0：实时模糊帧率下限与上限（托盘不直接暴露，仅作钳制）。</summary>
+    public const int MinLiveBlurFps = 10;
+    public const int MaxLiveBlurFps = 60;
+
+    /// <summary>v1.18.0：不透明度钳制；非有限值退回默认值。</summary>
+    public static double ClampCardOpacity(double value)
+        => double.IsFinite(value) ? Math.Clamp(value, MinCardOpacity, MaxCardOpacity) : DefaultCardOpacity;
+
+    /// <summary>v1.18.0：实时模糊帧率钳制；非有限值退回默认值。</summary>
+    public static int ClampLiveBlurFps(int value)
+        => Math.Clamp(value <= 0 ? DefaultLiveBlurFps : value, MinLiveBlurFps, MaxLiveBlurFps);
+
     /// <summary>模糊半径钳制；非有限值（NaN/∞）退回默认值。</summary>
     public static double ClampBlurRadius(double value)
         => double.IsFinite(value) ? Math.Clamp(value, MinPanelBlurRadius, MaxPanelBlurRadius) : DefaultPanelBlurRadius;
@@ -125,8 +184,30 @@ public sealed class AppConfig
     /// v10：新增 <see cref="StorageMode"/>，条目从保管库迁到桌面同名真实文件夹（InPlace）；
     /// v11：移除“连任务栏一起模糊”（展开背景改为纯全屏壁纸模糊，始终覆盖任务栏），
     ///      模糊半径改为同时作用于卡片与展开背景，新增 <see cref="DisableAnimations"/>。
+    /// v12：表面形式与配色主题拆开（新增 <see cref="CardStyle"/>），
+    ///      新增 <see cref="CardOpacity"/> 与 <see cref="LiveBlurFps"/>，新增实时动态背景模糊。
+    /// v13：新增壁纸放置校准缓存（<see cref="WallpaperOffsetX"/> / <see cref="WallpaperOffsetY"/> /
+    ///      <see cref="WallpaperOffsetStamp"/>），让卡片玻璃瓦片与展开背景共用同一份偏移。
     /// </summary>
-    public int SchemaVersion { get; set; } = 11;
+    public int SchemaVersion { get; set; } = 13;
+
+    /// <summary>
+    /// v1.19.0：壁纸放置校准的水平 / 垂直偏移（DIP）。
+    ///
+    /// Windows 的“填充”并非严格居中裁切，超宽屏 + 16:9 壁纸这类组合下会有固定平移
+    /// （本机实测竖直约 82px）。这个偏移由“抓真实桌面 + 分块配准”算出，缓存下来，
+    /// 启动时直接使用，避免每次开程序重新校准。
+    /// </summary>
+    public double WallpaperOffsetX { get; set; }
+
+    /// <inheritdoc cref="WallpaperOffsetX"/>
+    public double WallpaperOffsetY { get; set; }
+
+    /// <summary>
+    /// v1.19.0：偏移对应的校准指纹（壁纸文件 + Windows 壁纸样式 + 屏幕几何）。
+    /// 与当前环境不符时视为缓存失效，需要重新校准。
+    /// </summary>
+    public string WallpaperOffsetStamp { get; set; } = string.Empty;
 
     /// <summary>
     /// v1.15.3：存储模型。默认 <see cref="StorageModel.Vault"/>，
@@ -164,6 +245,25 @@ public sealed class AppConfig
 
     /// <summary>全局卡片底色主题（v1.9.0：浅色 / 深色 / 跟随系统 / 自动壁纸取色）。</summary>
     public CardTheme CardTheme { get; set; } = CardTheme.Light;
+
+    /// <summary>
+    /// v1.18.0：表面形式（纯色 / 静态模糊 / 实时模糊）。与 <see cref="CardTheme"/> 正交。
+    /// 默认 <see cref="CardStyle.StaticBlur"/>，与 v1.17.0 的“玻璃 + 壁纸模糊”观感一致。
+    /// </summary>
+    public CardStyle CardStyle { get; set; } = CardStyle.StaticBlur;
+
+    /// <summary>
+    /// v1.18.0：纯色卡片底色的不透明度（0–1）。只影响底色，文字/图标/描边不受影响。
+    /// 仅当 <see cref="CardStyle"/> = <see cref="CardStyle.Solid"/> 时有意义；
+    /// 模糊形态的浓淡由 <see cref="PanelBlurRadius"/> 的玻璃 tint 决定。
+    /// </summary>
+    public double CardOpacity { get; set; } = AppearanceLimits.DefaultCardOpacity;
+
+    /// <summary>
+    /// v1.18.0：实时动态模糊的帧率上限（10–60）。模糊后的画面看不出帧率差异，
+    /// 默认 24fps：既跟得上动态壁纸，又把 CPU 占用压在可接受范围。
+    /// </summary>
+    public int LiveBlurFps { get; set; } = AppearanceLimits.DefaultLiveBlurFps;
 
     /// <summary>是否绘制卡片柔和阴影（N3），托盘菜单可即时开关。</summary>
     public bool ShowShadow { get; set; } = true;

@@ -42,8 +42,13 @@ internal static class ScreenCapture
 
     /// <summary>
     /// 从指定 DC 抓取像素（内部复用）。坐标相对该 DC 原点。
+    ///
+    /// v1.20.0：<paramref name="captureLayered"/>=false 时不带 <c>CAPTUREBLT</c>。
+    /// 从壁纸层窗口自己的 DC 抓取时必须这样——要的是该窗口绘制的内容，
+    /// 带上 CAPTUREBLT 会把桌面合成结果（含其它分层窗口）一起抓进来。
     /// </summary>
-    private static byte[]? CaptureBgraFrom(IntPtr sourceDc, int x, int y, int width, int height, out int stride)
+    internal static byte[]? CaptureBgraFrom(IntPtr sourceDc, int x, int y, int width, int height,
+        out int stride, bool captureLayered = true)
     {
         stride = 0;
         if (sourceDc == IntPtr.Zero || width <= 0 || height <= 0) return null;
@@ -58,8 +63,8 @@ internal static class ScreenCapture
             if (memoryDc == IntPtr.Zero || bitmap == IntPtr.Zero) return null;
 
             previous = NativeMethods.SelectObject(memoryDc, bitmap);
-            bool copied = NativeMethods.BitBlt(memoryDc, 0, 0, width, height, sourceDc, x, y,
-                NativeMethods.SRCCOPY | NativeMethods.CAPTUREBLT);
+            uint rop = NativeMethods.SRCCOPY | (captureLayered ? NativeMethods.CAPTUREBLT : 0u);
+            bool copied = NativeMethods.BitBlt(memoryDc, 0, 0, width, height, sourceDc, x, y, rop);
             if (!copied) return null;
 
             var info = new NativeMethods.BITMAPINFO

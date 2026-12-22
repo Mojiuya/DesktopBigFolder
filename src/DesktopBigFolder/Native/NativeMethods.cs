@@ -207,6 +207,18 @@ namespace DesktopBigFolder.Native;
 
     public const uint PW_RENDERFULLCONTENT = 0x00000002;
 
+    /// <summary>
+    /// 临时切换当前线程的 DPI 感知上下文，返回原上下文（用完必须还原）。
+    ///
+    /// v1.19.0：调用方是 PerMonitorV2 进程，而 Progman 是 DPI 不感知的传统窗口；
+    /// 在这种组合下 PrintWindow 会返回 FALSE 且画不出内容（实测）。切成 UNAWARE 后
+    /// 就能正常渲染出壁纸层，这是壁纸放置校准能拿到“真实桌面”的前提。
+    /// </summary>
+    [DllImport("user32.dll")]
+    public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
+
+    public static readonly IntPtr DPI_AWARENESS_CONTEXT_UNAWARE = new(-1);
+
     [DllImport("kernel32.dll")]
     public static extern uint GetCurrentThreadId();
 
@@ -458,6 +470,38 @@ namespace DesktopBigFolder.Native;
     /// <summary>Windows 11 系统背景类型：2=Mica，3=Acrylic，4=Tabbed。</summary>
     public const int DWMWA_SYSTEMBACKDROP_TYPE = 38;
     public const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+
+    // ---- v1.18.0：抓屏显示亲和性 ----
+    // 实时动态模糊要让卡片“看见自己背后的桌面”，而抓屏一定会抓到卡片自身
+    // （上一帧画出来的模糊底），形成“模糊套模糊”的自反馈：几次之后就收敛成
+    // 一块静止的死色，动态壁纸在里面彻底不动。
+    // WDA_EXCLUDEFROMCAPTURE 让窗口在抓屏画面里消失，露出的正是背后的内容——
+    // 这是唯一不引入画面残影的官方手段（项目实测：开启时两帧像素差 9.25，
+    // 关闭时 0.063，即背景被冻结）。
+    // 副作用：卡片在用户的截图/录屏/直播里也会不可见，因此只在实时模糊形态下启用。
+    public const uint WDA_NONE = 0x00000000;
+    public const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint affinity);
+
+    /// <summary>
+    /// 设置窗口是否从抓屏画面中排除。失败（老系统 / 非顶层窗口）返回 false，
+    /// 调用方据此降级：实时模糊仍可运行，只是会带上自反馈的轻微残影。
+    /// </summary>
+    public static bool TrySetCaptureExcluded(IntPtr hwnd, bool excluded)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return false;
+        try
+        {
+            return SetWindowDisplayAffinity(hwnd, excluded ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     /// <summary>找到 Explorer 桌面宿主窗口（DefView 的父窗口）。不向 Explorer 注入代码。</summary>
     public static IntPtr FindDesktopHost()

@@ -32,6 +32,16 @@ internal static class SelfTestRunner
             if (!condition) failures++;
         }
 
+        // v1.18.0：取底色画刷里最大的 alpha（纯色是 SolidColorBrush，底色是 LinearGradientBrush）。
+        static int MaxAlpha(Brush brush) => brush switch
+        {
+            SolidColorBrush solid => solid.Color.A,
+            LinearGradientBrush gradient => gradient.GradientStops.Count == 0
+                ? 0
+                : gradient.GradientStops.Max(stop => (int)stop.Color.A),
+            _ => 0
+        };
+
         try
         {
             // ---- B1：M ≤ N ----
@@ -743,7 +753,7 @@ internal static class SelfTestRunner
             var maskConfig = new AppConfig { SchemaVersion = 7, IconMask = (IconMask)42 };
             ConfigService.Normalize(maskConfig);
             Check("v12.2 遮罩越界回落“无”", maskConfig.IconMask == IconMask.None);
-            Check("v17 配置结构版本为 11", new AppConfig().SchemaVersion == 11);
+            Check("v19 配置结构版本为 13", new AppConfig().SchemaVersion == 13);
 
             // v1.15.3：schema 10 新增 StorageMode；旧配置（schema 9）读入后应默认 Vault，
             // 枚举越界值也要回落，避免未来手改配置把程序带进未定义状态。
@@ -1036,8 +1046,11 @@ internal static class SelfTestRunner
                 typeof(AppConfig).GetProperty("BlurTaskbar") is null);
             var schemaEleven = new AppConfig { SchemaVersion = 10 };
             ConfigService.Normalize(schemaEleven);
-            Check("v17 旧配置升级到 schema 11，动效默认开",
-                schemaEleven.SchemaVersion == 11 && !schemaEleven.DisableAnimations);
+            // v1.18.0：schema 升到 12；旧配置没有 CardStyle 字段，必须落到“静态模糊”，
+            // 否则升级后所有卡片会从“玻璃 + 壁纸模糊”突变成纯色。
+            Check("v19 旧配置升级到 schema 13，动效默认开且形式回落静态模糊",
+                schemaEleven.SchemaVersion == 13 && !schemaEleven.DisableAnimations &&
+                schemaEleven.CardStyle == CardStyle.StaticBlur);
             Check("v17 动效开关可关闭并可恢复",
                 MotionProfile.SetEnabled(false) && !MotionProfile.Enabled &&
                 MotionProfile.SetEnabled(true) && MotionProfile.Enabled);
@@ -1219,6 +1232,31 @@ internal static class SelfTestRunner
             Check("v17 模糊数值文案", UiText.PanelBlurRadius == "大文件夹模糊数值", UiText.PanelBlurRadius);
             Check("v17 图标形状文案", UiText.IconShape == "图标形状", UiText.IconShape);
             Check("v17 关闭所有动效文案", UiText.DisableAnimations == "关闭所有动效", UiText.DisableAnimations);
+
+            // ---- v1.18.0：表面形式（纯色 / 静态模糊 / 实时模糊）----
+            Check("v18 默认形式为静态模糊", new AppConfig().CardStyle == CardStyle.StaticBlur);
+            Check("v18 形式枚举恰好三值", Enum.GetValues<CardStyle>().Length == 3);
+            Check("v18 透明度钳制在 0–1",
+                Math.Abs(AppearanceLimits.ClampCardOpacity(-1)) < 1e-6 &&
+                Math.Abs(AppearanceLimits.ClampCardOpacity(2) - 1) < 1e-6 &&
+                Math.Abs(AppearanceLimits.ClampCardOpacity(double.NaN) -
+                         AppearanceLimits.DefaultCardOpacity) < 1e-6);
+            Check("v18 实时帧率钳制在上下限之间",
+                AppearanceLimits.ClampLiveBlurFps(1) == AppearanceLimits.MinLiveBlurFps &&
+                AppearanceLimits.ClampLiveBlurFps(999) == AppearanceLimits.MaxLiveBlurFps &&
+                AppearanceLimits.ClampLiveBlurFps(0) == AppearanceLimits.DefaultLiveBlurFps);
+            Check("v18 形式与透明度文案",
+                UiText.CardStyleMenu == "大文件夹形式" && UiText.CardOpacity == "大文件夹透明度");
+            Check("v18 新增文案仍符合用语统一",
+                UiText.IsUnifiedWording(UiText.CardStyleMenu) &&
+                UiText.IsUnifiedWording(UiText.CardOpacity));
+            Check("v18 实时模糊服务可被反射找到",
+                typeof(SelfTestRunner).Assembly.GetType("DesktopBigFolder.Services.LiveBlurService") is not null);
+            Check("v18 卡片提供实时帧入口",
+                typeof(DesktopBigFolder.Views.BigFolderCard).GetMethod("SetLiveBlurFrame") is not null &&
+                typeof(DesktopBigFolder.Views.BigFolderCard).GetMethod("SetCardBackground") is not null);
+            Check("v18 抓屏排除入口存在",
+                typeof(DesktopBigFolder.Native.NativeMethods).GetMethod("TrySetCaptureExcluded") is not null);
             Check("v12.5 壁纸校准可由宿主注入卡片矩形",
                 typeof(DesktopBigFolder.Services.BackdropService).GetProperty("CardsProvider") is not null);
 
@@ -1338,6 +1376,214 @@ internal static class SelfTestRunner
                 sysPalette.Background is not null && sysPalette.GlassTint is not null &&
                 sysPalette.GlassRim is not null,
                 $"accent=#{sysTheme.AccentColor.R:X2}{sysTheme.AccentColor.G:X2}{sysTheme.AccentColor.B:X2}");
+
+            // ---- v1.18.0：三种表面形式的调色板差异（不创建任何窗口，可在自测里跑）----
+            // 纯色形态必须“没有玻璃画刷”（卡片据此折叠玻璃层、改用不透明底色），
+            // 两种模糊形态必须“有玻璃画刷”（否则卡片会退成纯色，模糊底无处可放）。
+            sysTheme.SetCardStyle(CardStyle.Solid);
+            var solidPalette = sysTheme.Palette;
+            Check("v18 纯色形态不生成玻璃画刷",
+                solidPalette.Style == CardStyle.Solid && solidPalette.GlassTint is null &&
+                solidPalette.GlassRim is null && solidPalette.Background is not null);
+
+            // 纯色底色 alpha 必须随透明度变化：这是“透明度百分比可调”的直接证据。
+            sysTheme.SetCardOpacity(0.5);
+            int alphaHalf = MaxAlpha(sysTheme.Palette.Background);
+            sysTheme.SetCardOpacity(1.0);
+            int alphaFull = MaxAlpha(sysTheme.Palette.Background);
+            Check("v18 纯色调色板底色 alpha 随透明度变化",
+                alphaFull > alphaHalf && alphaHalf > 0,
+                $"50%={alphaHalf}, 100%={alphaFull}");
+
+            sysTheme.SetCardStyle(CardStyle.StaticBlur);
+            Check("v18 静态模糊形态生成玻璃画刷",
+                sysTheme.Palette.Style == CardStyle.StaticBlur &&
+                sysTheme.Palette.GlassTint is not null &&
+                sysTheme.Palette.GlassSheen is not null &&
+                sysTheme.Palette.GlassRim is not null &&
+                sysTheme.Palette.GlassOutline is not null);
+
+            sysTheme.SetCardStyle(CardStyle.LiveBlur);
+            Check("v18 实时模糊形态同样具备玻璃层（底面由抓帧管线提供）",
+                sysTheme.Palette.Style == CardStyle.LiveBlur &&
+                sysTheme.Palette.GlassTint is not null);
+
+            // ---- v1.18.0：实时抓帧管线冒烟测试 ----
+            // 真的起一次后台线程、抓一次屏幕、模糊一帧、再停掉。只读屏幕像素，不创建窗口。
+            // 这一步覆盖的是纯逻辑自测碰不到的部分：GDI 表面的创建/回收、线程启停、
+            // 以及“抓回来的一帧确实是有效位图”（宽高大于 0 且像素不是全黑）。
+            try
+            {
+                int frames = 0;
+                int width = 0, height = 0;
+                long brightness = 0;
+                using var live = new LiveBlurService();
+                live.FrameReady += (_, image) =>
+                {
+                    frames++;
+                    if (image is null) return;
+                    width = image.PixelWidth;
+                    height = image.PixelHeight;
+                    // 整张图抽样算平均亮度（只作信息输出）：壁纸可能是纯黑，
+                    // 亮度为 0 是合法结果，不能作为失败判据。
+                    try
+                    {
+                        int stride = image.PixelWidth * 4;
+                        var probe = new byte[stride * image.PixelHeight];
+                        image.CopyPixels(probe, stride, 0);
+                        long sum = 0;
+                        int count = 0;
+                        int step = Math.Max(4, probe.Length / 2000 / 4 * 4);
+                        for (int i = 0; i + 2 < probe.Length; i += step)
+                        {
+                            sum += probe[i] + probe[i + 1] + probe[i + 2];
+                            count++;
+                        }
+                        brightness = sum / Math.Max(1, count);
+                    }
+                    catch { }
+                };
+                live.SetTargets(new[] { new LiveBlurService.Target("selftest-probe", 120, 120, 320, 240, 16) });
+                live.Start();
+
+                // 泵 400ms 消息循环：既让 Dispatcher 把后台线程回的帧派发出来，又不卡住 UI 线程。
+                var framePump = new System.Windows.Threading.DispatcherFrame();
+                var timer = new System.Windows.Threading.DispatcherTimer(
+                    System.Windows.Threading.DispatcherPriority.Background)
+                { Interval = TimeSpan.FromMilliseconds(400) };
+                timer.Tick += (_, _) =>
+                {
+                    timer.Stop();
+                    framePump.Continue = false;
+                };
+                timer.Start();
+                System.Windows.Threading.Dispatcher.PushFrame(framePump);
+                timer.Stop();
+
+                bool wasRunning = live.IsRunning;
+                live.Stop();
+                // 断言看两件事：后台线程真的启停过；产出位图的尺寸恰好是
+                // 「卡片 320×240 降采样 1/2 = 160×120」——尺寸对，说明抓取 → 降采样
+                // → 模糊 → 裁掉外扩边 这四步的几何全部正确。
+                Check("v18 实时抓帧能产出正确尺寸的位图",
+                    wasRunning && !live.IsRunning && frames > 0 &&
+                    width == 160 && height == 120,
+                    $"frames={frames}, {width}×{height}, 亮度={brightness}");
+
+                // ---- v1.18.1：贴边卡片必须也能出帧 ----
+                // 回归点：旧实现在「卡片外扩区越出虚拟桌面」时直接放弃整帧，于是贴着屏幕上/左/右
+                // 边缘的卡片永远拿不到帧，只能退回静态壁纸底（用户实测 10 张里有 4 张这样）。
+                // 这里把目标放在 (0,0)，断言它照样出帧，且尺寸仍是「200×200 降采样 1/2 = 100×100」
+                // ——尺寸对说明裁掉越界部分之后，取到的仍然是卡片本体而不是被裁偏的区域。
+                int edgeFrames = 0;
+                int edgeW = 0, edgeH = 0;
+                using (var edge = new LiveBlurService())
+                {
+                    edge.FrameReady += (_, image) =>
+                    {
+                        if (image is null) return;
+                        edgeFrames++;
+                        edgeW = image.PixelWidth;
+                        edgeH = image.PixelHeight;
+                    };
+                    edge.SetTargets(new[] { new LiveBlurService.Target("selftest-edge", 0, 0, 200, 200, 24) });
+                    edge.Start();
+
+                    var edgePump = new System.Windows.Threading.DispatcherFrame();
+                    var edgeTimer = new System.Windows.Threading.DispatcherTimer(
+                        System.Windows.Threading.DispatcherPriority.Background)
+                    { Interval = TimeSpan.FromMilliseconds(400) };
+                    edgeTimer.Tick += (_, _) =>
+                    {
+                        edgeTimer.Stop();
+                        edgePump.Continue = false;
+                    };
+                    edgeTimer.Start();
+                    System.Windows.Threading.Dispatcher.PushFrame(edgePump);
+                    edgeTimer.Stop();
+                    edge.Stop();
+                }
+                Check("v18.1 贴着屏幕边缘的卡片也能抓到帧",
+                    edgeFrames > 0 && edgeW == 100 && edgeH == 100,
+                    $"frames={edgeFrames}, {edgeW}×{edgeH}");
+
+                // ---- v1.19.0：壁纸放置偏移（卡片静态模糊与真实壁纸错位的根因）----
+                // Windows 的“填充”不是严格的居中裁切：本机 3440×1440 屏 + 3840×2160 壁纸
+                // 实测竖直偏 82px。展开背景早已校准，卡片瓦片没有，于是卡片里的模糊整体错位。
+                // 这里钉住三件事：居中裁切的数值、偏移的平移、离谱偏移必须被拒绝。
+                var screenRect = new Rect(0, 0, 3440, 1440);
+                var centered = WallpaperPlacement.PlaceWith(screenRect, 3840, 2160, default);
+                Check("v19 cover 居中：上下各裁 247.5、高 1935",
+                    Math.Abs(centered.X) < 0.01 && Math.Abs(centered.Y + 247.5) < 0.01 &&
+                    Math.Abs(centered.Width - 3440) < 0.01 &&
+                    Math.Abs(centered.Height - 1935) < 0.01,
+                    $"({centered.X:0.#},{centered.Y:0.#}) {centered.Width:0.#}×{centered.Height:0.#}");
+
+                var shifted = WallpaperPlacement.PlaceWith(screenRect, 3840, 2160, new Vector(0, 82));
+                Check("v19 校准偏移按 DIP 平移到绘制矩形",
+                    Math.Abs(shifted.Y - (centered.Y + 82)) < 0.01,
+                    $"y={shifted.Y:0.#}（居中 {centered.Y:0.#}）");
+
+                Check("v19 偏移合理性：82px 接受、400px 拒绝",
+                    WallpaperPlacement.IsPlausible(new Vector(0, 82), screenRect) &&
+                    !WallpaperPlacement.IsPlausible(new Vector(400, 0), screenRect),
+                    $"上限={Math.Min(screenRect.Width, screenRect.Height) * 0.25:0}");
+
+                // 持久化：读回后数值不变，schema 升到 13；手改配置写出离谱数值要被钳制。
+                var placed = new AppConfig
+                {
+                    SchemaVersion = 12,
+                    WallpaperOffsetY = 83.3,
+                    WallpaperOffsetStamp = "stamp-a"
+                };
+                ConfigService.Normalize(placed);
+                Check("v19 偏移随配置持久化",
+                    placed.SchemaVersion == 13 && Math.Abs(placed.WallpaperOffsetY - 83.3) < 0.01 &&
+                    placed.WallpaperOffsetX == 0 && placed.WallpaperOffsetStamp == "stamp-a",
+                    $"({placed.WallpaperOffsetX:0.#},{placed.WallpaperOffsetY:0.#}) '{placed.WallpaperOffsetStamp}'");
+
+                var wild = new AppConfig { WallpaperOffsetX = 99999, WallpaperOffsetY = double.NaN };
+                ConfigService.Normalize(wild);
+                Check("v19 离谱偏移被钳制/清零",
+                    Math.Abs(wild.WallpaperOffsetX - 4096) < 0.01 && wild.WallpaperOffsetY == 0,
+                    $"x={wild.WallpaperOffsetX:0.#}, y={wild.WallpaperOffsetY:0.#}");
+
+                // ---- v1.20.0：壁纸层像素源 ----
+                // 数据源从「注册表壁纸文件」换成「屏幕真实像素」。
+                // 前者在本机实测已证明与屏幕显示不是同一张图，后者逐像素一致。
+                int screenW = DesktopBigFolder.Native.NativeMethods.GetSystemMetrics(0);
+                int screenH = DesktopBigFolder.Native.NativeMethods.GetSystemMetrics(1);
+                var surface = WallpaperSurface.TryCapture(screenW, screenH, out string surfaceReason);
+                Check("v20 壁纸层能抓到真实像素",
+                    surface is not null && surface.Width == screenW && surface.Height == screenH,
+                    surface is null ? $"失败：{surfaceReason}" : $"{surface.Width}×{surface.Height}");
+
+                string fingerprint1 = WallpaperSurface.Fingerprint();
+                string fingerprint2 = WallpaperSurface.Fingerprint();
+                Check("v20 屏幕指纹可用且稳定",
+                    fingerprint1 != "unavailable" && fingerprint1 == fingerprint2,
+                    $"{fingerprint1} / {fingerprint2}");
+
+                var tile = GlassBackdropService.Get(AppearanceLimits.DefaultPanelBlurRadius);
+                bool hasTile = tile.HasValue && tile.Value.Image is not null;
+                Check("v20 玻璃瓦片可由像素源生成",
+                    hasTile,
+                    hasTile ? $"{tile!.Value.Image.PixelWidth}×{tile.Value.Image.PixelHeight}" : "瓦片为空");
+
+                // 诊断开关（不设置就不跑）：在真实桌面上跑一次完整配准，
+                // 用来确认“抓 Progman → 合成预测帧 → 分块配准”这条链路在实机上算得出来。
+                // 不能设成常驻断言：桌面被窗口占满时配准本就该失败。
+                if (Environment.GetEnvironmentVariable("DESKTOPBIGFOLDER_SELFTEST_PLACEMENT") == "1")
+                {
+                    bool calibrated = WallpaperPlacement.Ensure(DisplayGeometry.Primary, null);
+                    Check("v19 实屏壁纸配准（诊断）", true,
+                        $"成功={calibrated}, offset=({WallpaperPlacement.OffsetX:0.#},{WallpaperPlacement.OffsetY:0.#}) DIP");
+                }
+            }
+            catch (Exception ex)
+            {
+                Check("v18 实时抓帧自测可运行", false, ex.GetType().Name);
+            }
         }
         catch (Exception ex)
         {
