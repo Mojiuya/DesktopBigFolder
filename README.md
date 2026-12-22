@@ -2,6 +2,13 @@
 
 Windows 11 / Windows 10 桌面图标收纳工具：把快捷方式、普通文件、文件夹收进一个 Fluent 风格的大文件夹卡片。
 
+> **纯 AI 开发声明**：本项目**全部由 AI 编写**——需求分析、架构设计、源代码、测试脚本与文档均由大语言模型（WorkBuddy）生成与迭代，人类仅负责提出需求、体验与验收反馈。
+>
+> **参考与引用**：本项目以 MIT License 开源（见 [LICENSE](LICENSE)）。使用的第三方组件、参考的同类开源项目及各自许可证见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)，主要包括：
+> - [.NET 8 / WPF](https://github.com/dotnet/runtime)（MIT）——应用运行时与 UI 框架；
+> - [Inno Setup 6.0.5](https://jrsoftware.org/isinfo.php) 及 [ChineseSimplified.isl](https://github.com/jrsoftware/issrc/blob/is-6_0_5/Files/Languages/Unofficial/ChineseSimplified.isl)——安装包制作与简体中文向导（构建期工具）；
+> - [desktop_box](https://github.com/kof2000git/desktop_box)（MIT，Copyright (c) 2026 kof2000git）——同类桌面收纳项目，仅参考其公开的桌面层窗口、失效监听与图标提取思路，未复制其源码。
+
 1.2.0 是收纳模型的一次重构：桌面项改为**移入本程序保管库**（同卷重命名，不改内容），
 桌面图标因此必然消失，不再依赖资源管理器“显示隐藏文件”的设置；拖出改为“取出并还原”，
 彻底去掉“源文件名与目标文件名相同”的系统弹窗。B1 显示规则、C4 视觉骨架、F1 权限模型保持不变。

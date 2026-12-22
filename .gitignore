@@ -20,3 +20,10 @@ dist/*.sha256
 dist/*.exe
 dist/*.zip
 snapshots/
+
+# 内部记录与过程产物（仅本地保留，不入公开仓库）
+.workbuddy/
+backups/
+reports/
+大文件夹提示词.txt
+新建 文本文档.txt
